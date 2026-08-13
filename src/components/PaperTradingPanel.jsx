@@ -1,31 +1,75 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   ArrowUpRight, 
   ArrowDownRight, 
   Layers, 
   History, 
   Sliders,
-  XOctagon
+  XOctagon,
+  Eye,
+  Star,
+  Plus,
+  Trash2
 } from 'lucide-react';
+import { subscribeLiveKline } from '../services/marketData';
 
 export default function PaperTradingPanel({
   portfolio,
   currentPrice,
   selectedAsset,
+  onSelectAsset,
   onExecuteManualTrade,
   onClosePosition,
+  botTargetStocks = [],
+  onToggleBotTargetStock,
 }) {
   const [tradeSizePct, setTradeSizePct] = useState(25);
   const [stopLossPct, setStopLossPct] = useState(1.0);
   const [takeProfitPct, setTakeProfitPct] = useState(2.0);
   const [activeTab, setActiveTab] = useState('POSITIONS');
 
+  // Background ticker prices for all active stocks in portfolio
+  const [assetPrices, setAssetPrices] = useState({});
+
   const { balance, positions, tradeHistory, realizedPnL, winCount, lossCount } = portfolio;
 
-  // Compute total unrealized P&L across ALL active positions
+  // Update live asset prices for all open trades in background
+  useEffect(() => {
+    if (!positions || positions.length === 0) return;
+
+    const unsubs = [];
+    const uniqueAssets = Array.from(new Set(positions.map((p) => p.asset.toUpperCase())));
+
+    uniqueAssets.forEach((symbol) => {
+      const unsub = subscribeLiveKline(symbol, '1m', (tick) => {
+        setAssetPrices((prev) => ({
+          ...prev,
+          [symbol]: tick.close,
+        }));
+      });
+      unsubs.push(unsub);
+    });
+
+    return () => {
+      unsubs.forEach((unsub) => unsub());
+    };
+  }, [positions]);
+
+  // Sync current price of selected asset
+  useEffect(() => {
+    if (selectedAsset && currentPrice > 0) {
+      setAssetPrices((prev) => ({
+        ...prev,
+        [selectedAsset.toUpperCase()]: currentPrice,
+      }));
+    }
+  }, [selectedAsset, currentPrice]);
+
+  // Compute total unrealized P&L across ALL active positions using live ticker prices
   let unrealizedPnL = 0;
   positions.forEach((pos) => {
-    const livePrice = pos.asset === selectedAsset ? currentPrice : pos.entryPrice;
+    const symbolKey = pos.asset.toUpperCase();
+    const livePrice = assetPrices[symbolKey] || (symbolKey === selectedAsset.toUpperCase() ? currentPrice : pos.entryPrice);
     if (pos.type === 'BUY') {
       unrealizedPnL += (livePrice - pos.entryPrice) * pos.amount;
     } else {
@@ -47,8 +91,11 @@ export default function PaperTradingPanel({
     }
   };
 
+  const isCurrentAssetFlagged = botTargetStocks.includes(selectedAsset?.toUpperCase());
+
   return (
     <div className="glass-panel p-4 flex flex-col h-full">
+      
       {/* Account Metrics Header in ₹ INR */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4 p-3 bg-gray-900/90 rounded-xl border border-gray-800 font-mono text-xs">
         <div>
@@ -79,14 +126,74 @@ export default function PaperTradingPanel({
         </div>
       </div>
 
+      {/* Flagged Bot Target Watchlist Bar */}
+      <div className="p-3 bg-gray-900/90 rounded-xl border border-gray-800 mb-4 space-y-2">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-bold text-white flex items-center gap-1.5">
+            <Star size={14} className="fill-emerald-400 text-emerald-400" />
+            Active Bot Target Watchlist ({botTargetStocks.length} Flagged Stocks)
+          </span>
+          
+          <button
+            onClick={() => onToggleBotTargetStock && onToggleBotTargetStock(selectedAsset)}
+            className={`px-2.5 py-1 rounded text-[11px] font-bold transition flex items-center gap-1 border ${
+              isCurrentAssetFlagged
+                ? 'bg-red-500/20 text-red-400 border-red-500/30 hover:bg-red-500/30'
+                : 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 hover:bg-emerald-500/30'
+            }`}
+          >
+            {isCurrentAssetFlagged ? (
+              <>
+                <Trash2 size={12} />
+                <span>Unflag {selectedAsset}</span>
+              </>
+            ) : (
+              <>
+                <Plus size={12} />
+                <span>Flag {selectedAsset} for Bot</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Flagged Badges */}
+        <div className="flex items-center flex-wrap gap-1.5">
+          {botTargetStocks.length === 0 ? (
+            <span className="text-xs text-gray-500 italic">No stocks flagged yet. Click "Flag [Stock] for Bot" to add stocks for automatic bot trading.</span>
+          ) : (
+            botTargetStocks.map((sym) => (
+              <div
+                key={sym}
+                className="flex items-center gap-1 px-2.5 py-1 bg-emerald-500/10 border border-emerald-500/30 rounded-lg text-xs font-mono font-bold text-emerald-400 shadow-sm"
+              >
+                <button
+                  onClick={() => onSelectAsset && onSelectAsset(sym)}
+                  className="hover:underline flex items-center gap-1"
+                >
+                  <Star size={12} className="fill-emerald-400" />
+                  <span>{sym}</span>
+                </button>
+                <button
+                  onClick={() => onToggleBotTargetStock && onToggleBotTargetStock(sym)}
+                  className="ml-1 text-gray-500 hover:text-red-400 font-sans text-xs px-1"
+                  title={`Remove ${sym} from Bot Targets`}
+                >
+                  ✕
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
       {/* Order Controls */}
       <div className="p-3 bg-gray-900/60 rounded-xl border border-gray-800 mb-4">
         <div className="flex items-center justify-between mb-2 text-xs font-semibold text-gray-300">
           <span className="flex items-center gap-1.5">
             <Sliders size={14} className="text-orange-400" />
-            Order Execution ({selectedAsset})
+            Place Trade Order for <strong className="text-orange-400 font-mono text-sm">{selectedAsset}</strong>
           </span>
-          <span className="text-gray-400 font-mono">Position Value: ₹{positionCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+          <span className="text-gray-400 font-mono">Position Size: ₹{positionCost.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
         </div>
 
         {/* Sliders */}
@@ -213,12 +320,15 @@ export default function PaperTradingPanel({
                   <th className="py-2 px-2">Entry Price</th>
                   <th className="py-2 px-2">Current</th>
                   <th className="py-2 px-2">Live P&L (₹)</th>
-                  <th className="py-2 px-2 text-right">Action</th>
+                  <th className="py-2 px-2 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {positions.map((pos) => {
-                  const livePrice = pos.asset === selectedAsset ? currentPrice : pos.entryPrice;
+                  const symbolKey = pos.asset.toUpperCase();
+                  const isCurrentlyViewed = symbolKey === selectedAsset.toUpperCase();
+                  const livePrice = assetPrices[symbolKey] || (isCurrentlyViewed ? currentPrice : pos.entryPrice);
+                  
                   const pnl = pos.type === 'BUY'
                     ? (livePrice - pos.entryPrice) * pos.amount
                     : (pos.entryPrice - livePrice) * pos.amount;
@@ -226,8 +336,19 @@ export default function PaperTradingPanel({
 
                   return (
                     <tr key={pos.id} className="border-b border-gray-800/60 hover:bg-gray-800/40">
-                      <td className="py-2 px-2 font-bold text-white flex items-center gap-1">
-                        <span>{pos.asset}</span>
+                      <td className="py-2 px-2 font-bold text-white flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (onSelectAsset) onSelectAsset(symbolKey);
+                          }}
+                          className="hover:text-orange-400 flex items-center gap-1 transition"
+                          title="Switch main chart to this stock"
+                        >
+                          <Eye size={13} className="text-gray-400 hover:text-orange-400" />
+                          <span>{pos.asset}</span>
+                        </button>
                         {pos.isBot && <span className="text-[9px] bg-blue-500/20 text-blue-400 border border-blue-500/30 px-1 rounded">BOT</span>}
                       </td>
                       <td className="py-2 px-2">
@@ -240,12 +361,28 @@ export default function PaperTradingPanel({
                       <td className={`py-2 px-2 font-bold ${pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                         {pnl >= 0 ? '+' : ''}₹{pnl.toLocaleString('en-IN', { minimumFractionDigits: 2 })} ({pnlPct.toFixed(2)}%)
                       </td>
-                      <td className="py-2 px-2 text-right">
+                      <td className="py-2 px-2 text-right space-x-1">
+                        {!isCurrentlyViewed && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onSelectAsset) onSelectAsset(symbolKey);
+                            }}
+                            className="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-orange-400 rounded border border-gray-700 text-[10px] font-sans font-semibold transition"
+                          >
+                            View Chart
+                          </button>
+                        )}
                         <button
-                          onClick={() => onClosePosition(pos.id)}
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onClosePosition(pos.id);
+                          }}
                           className="px-2 py-1 bg-gray-800 hover:bg-red-900/50 text-red-400 rounded border border-gray-700 hover:border-red-600 text-[10px] font-sans font-semibold transition"
                         >
-                          Square Off (Close)
+                          Square Off
                         </button>
                       </td>
                     </tr>

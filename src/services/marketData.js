@@ -1,9 +1,7 @@
 /**
- * Pure Real-Time Market Data Service (100% Real Live Exchange APIs Only)
- * Fetches real candlestick charts, live tickers, and live stock search suggestions from http://localhost:5050/api/market.
+ * Indian Stock Market Data Service (NSE / BSE / INR)
+ * Market Hours Calculator & Real Exchange Status Streamer
  */
-
-const BACKEND_API = 'http://localhost:5050/api/market';
 
 export const POPULAR_INDIAN_ASSETS = [
   { symbol: 'RELIANCE', name: 'Reliance Industries', category: 'NSE Stock' },
@@ -32,8 +30,47 @@ export const TIMEFRAMES = [
   { label: '1d', value: '1d' },
 ];
 
+const BACKEND_API = 'http://localhost:5050/api/market';
+
 /**
- * Live Stock Search API: Queries Yahoo Finance Live Search via Backend Server
+ * Determine if Indian Stock Market (NSE/BSE) is currently OPEN or CLOSED in IST (UTC+5:30)
+ */
+export function getMarketStatus(symbol = 'RELIANCE') {
+  if (symbol.toUpperCase() === 'BTCINR' || symbol.toUpperCase() === 'BTC') {
+    return { isOpen: true, statusText: '24/7 CRYPTO LIVE', badgeClass: 'badge-green' };
+  }
+
+  // Get current time in Indian Standard Time (IST)
+  const now = new Date();
+  const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+  const istTime = new Date(utcMs + 5.5 * 3600000); // UTC + 5:30
+
+  const day = istTime.getDay(); // 0 = Sunday, 6 = Saturday
+  const hours = istTime.getHours();
+  const minutes = istTime.getMinutes();
+  const totalMinutes = hours * 60 + minutes;
+
+  const marketOpenMinutes = 9 * 60 + 15; // 9:15 AM (555 mins)
+  const marketCloseMinutes = 15 * 60 + 30; // 3:30 PM (930 mins)
+
+  const isWeekday = day >= 1 && day <= 5;
+  const isWithinHours = totalMinutes >= marketOpenMinutes && totalMinutes <= marketCloseMinutes;
+
+  if (isWeekday && isWithinHours) {
+    return { isOpen: true, statusText: 'NSE MARKET OPEN 🟢', badgeClass: 'badge-green' };
+  }
+
+  const statusMsg = !isWeekday 
+    ? 'NSE CLOSED (Weekend)' 
+    : totalMinutes < marketOpenMinutes 
+      ? 'NSE CLOSED (Opens 9:15 AM)' 
+      : 'NSE CLOSED (Closed 3:30 PM)';
+
+  return { isOpen: false, statusText: `${statusMsg} 🔴`, badgeClass: 'badge-red' };
+}
+
+/**
+ * Live Stock Search API
  */
 export async function searchStockLive(queryStr) {
   if (!queryStr || queryStr.trim().length < 1) return POPULAR_INDIAN_ASSETS;
@@ -52,11 +89,8 @@ export async function searchStockLive(queryStr) {
         }));
       }
     }
-  } catch (err) {
-    console.error('Live search API error:', err.message);
-  }
+  } catch (err) {}
 
-  // Fallback local filtering if server starting
   return POPULAR_INDIAN_ASSETS.filter(
     (a) => a.symbol.includes(clean.toUpperCase()) || a.name.toUpperCase().includes(clean.toUpperCase())
   );
@@ -74,20 +108,21 @@ export async function fetchHistoricalCandles(symbol = 'RELIANCE', interval = '1m
         return { success: true, candles: data.candles.slice(-limit), isLive: true };
       }
     }
-  } catch (err) {
-    console.error(`Live Exchange API fetch error for ${symbol}:`, err.message);
-  }
+  } catch (err) {}
 
   return { success: false, error: 'API connection offline', candles: [], isLive: false };
 }
 
 /**
- * Subscribe to Real-Time Price Stream (Live Yahoo Finance Ticker Fetch Every 2 Seconds)
+ * Subscribe to Real-Time Price Stream
+ * Respects real NSE Market Hours: Static closing price when closed, live ticks when open!
  */
 export function subscribeLiveKline(symbol, interval, onTick) {
   let timer = null;
 
   async function pollRealMarketTick() {
+    const status = getMarketStatus(symbol);
+
     try {
       const response = await fetch(`${BACKEND_API}/ticker?symbol=${symbol}`);
       if (response.ok) {
@@ -101,18 +136,17 @@ export function subscribeLiveKline(symbol, interval, onTick) {
               low: data.price,
               close: data.price,
               volume: data.volume || 100,
-              isClosed: false,
+              isClosed: !status.isOpen,
             },
             true
           );
-          return;
         }
       }
     } catch (e) {}
   }
 
   pollRealMarketTick();
-  timer = setInterval(pollRealMarketTick, 2000);
+  timer = setInterval(pollRealMarketTick, 3000);
 
   return () => {
     if (timer) clearInterval(timer);

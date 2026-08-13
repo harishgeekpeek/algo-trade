@@ -1,180 +1,247 @@
 /**
- * Historical Backtester Service
- * Simulates algo strategy execution on real historical Indian stock candles (NSE / BSE in ₹)
+ * Advanced Quantitative Backtesting Engine (Supports Intraday & Swing Modes)
+ * Simulates strategy execution over historical candles fetched from Yahoo Finance.
+ * For Intraday Mode: Enforces mandatory same-day square-off at 3:15 PM IST / market close!
  */
 
 import { evaluateStrategy } from './strategyEngine.js';
 
-export function runBacktest(candles, strategyId = 'MULTI_CONFLUENCE', initialCapital = 100000, params = {}) {
-  if (!candles || candles.length < 50) {
+export function runBacktest({
+  candles,
+  strategyKey = 'MULTI_CONFLUENCE',
+  initialCapital = 100000,
+  tradeCapitalPct = 25,
+  stopLossPct = 1.0,
+  takeProfitPct = 2.0,
+  isIntradayMode = true, // Default: Intraday Mode (Same-day square-off)
+}) {
+  if (!candles || candles.length < 30) {
     return {
-      error: 'Not enough historical data for backtesting. Minimum 50 candles required.',
+      error: 'Insufficient historical candle data. Minimum 30 candles required for backtest.',
+      trades: [],
+      metrics: null,
     };
   }
 
-  let balance = initialCapital;
+  let currentBalance = initialCapital;
+  let peakBalance = initialCapital;
+  let maxDrawdownPct = 0;
   let activePosition = null;
-  let totalTrades = 0;
-  let winningTrades = 0;
-  let losingTrades = 0;
-  let maxBalance = initialCapital;
-  let maxDrawdown = 0;
 
-  const trades = [];
-  const equityCurve = [{ time: candles[30].time, equity: initialCapital }];
+  const closedTrades = [];
+  const equityCurve = [];
+  let winCount = 0;
+  let lossCount = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
 
-  const slPct = params.stopLossPct || 1.0;
-  const tpPct = params.takeProfitPct || 2.0;
-  const tradeSizePct = params.tradeSizePct || 25; // 25% of balance per trade
+  // Track unique trading days in dataset
+  const uniqueDaysSet = new Set();
 
-  // Step through candles starting from candle 30
-  for (let i = 30; i < candles.length; i++) {
+  // Candle-by-candle simulation loop
+  for (let i = 25; i < candles.length; i++) {
     const historicalSlice = candles.slice(0, i + 1);
-    const candle = candles[i];
-    const price = candle.close;
+    const currentCandle = candles[i];
+    const price = currentCandle.close;
 
-    // Check open position SL / TP hits
+    // Convert epoch time (seconds) to IST Date
+    const candleDateObj = new Date(currentCandle.time * 1000);
+    const timeStr = candleDateObj.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+    const dayDateStr = candleDateObj.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
+    uniqueDaysSet.add(dayDateStr);
+
+    const hours = candleDateObj.getHours();
+    const minutes = candleDateObj.getMinutes();
+    const isIntradayMarketClose = (hours === 15 && minutes >= 15) || hours >= 16;
+
+    // 1. Check active position SL, TP, or Intraday Day-End Square-Off
     if (activePosition) {
-      const { type, entryPrice, amount, sl, tp, openTime } = activePosition;
-      let exitReason = null;
+      let isClosed = false;
       let exitPrice = price;
+      let exitReason = null;
 
-      if (type === 'BUY') {
-        if (candle.low <= sl) {
+      // In Intraday Mode, check if market day is ending (3:15 PM IST or new day)
+      const positionDayStr = activePosition.openDateStr;
+      const isNewDay = positionDayStr && positionDayStr !== dayDateStr;
+
+      if (isIntradayMode && (isIntradayMarketClose || isNewDay)) {
+        isClosed = true;
+        exitPrice = price;
+        exitReason = 'Intraday Session Auto Square-Off (3:15 PM) ⏰';
+      } else if (activePosition.type === 'BUY') {
+        if (currentCandle.low <= activePosition.sl) {
+          isClosed = true;
+          exitPrice = activePosition.sl;
           exitReason = 'Stop Loss Hit 🛑';
-          exitPrice = sl;
-        } else if (candle.high >= tp) {
+        } else if (currentCandle.high >= activePosition.tp) {
+          isClosed = true;
+          exitPrice = activePosition.tp;
           exitReason = 'Take Profit Hit 🎯';
-          exitPrice = tp;
         }
-      } else if (type === 'SELL') {
-        if (candle.high >= sl) {
+      } else if (activePosition.type === 'SELL') {
+        if (currentCandle.high >= activePosition.sl) {
+          isClosed = true;
+          exitPrice = activePosition.sl;
           exitReason = 'Stop Loss Hit 🛑';
-          exitPrice = sl;
-        } else if (candle.low <= tp) {
+        } else if (currentCandle.low <= activePosition.tp) {
+          isClosed = true;
+          exitPrice = activePosition.tp;
           exitReason = 'Take Profit Hit 🎯';
-          exitPrice = tp;
         }
       }
 
-      if (exitReason) {
-        let pnl = 0;
-        if (type === 'BUY') {
-          pnl = (exitPrice - entryPrice) * amount;
+      if (isClosed) {
+        const pnl = activePosition.type === 'BUY'
+          ? (exitPrice - activePosition.entryPrice) * activePosition.amount
+          : (activePosition.entryPrice - exitPrice) * activePosition.amount;
+
+        const returnedCapital = activePosition.entryPrice * activePosition.amount + pnl;
+        currentBalance += returnedCapital;
+
+        if (pnl > 0) {
+          winCount++;
+          grossProfit += pnl;
         } else {
-          pnl = (entryPrice - exitPrice) * amount;
+          lossCount++;
+          grossLoss += Math.abs(pnl);
         }
 
-        balance += pnl;
-        totalTrades++;
-
-        if (pnl > 0) winningTrades++;
-        else losingTrades++;
-
-        trades.push({
-          id: `BT-${totalTrades}`,
-          type,
-          entryPrice,
-          exitPrice,
-          amount,
-          pnl,
-          pnlPct: (pnl / (entryPrice * amount)) * 100,
-          openTime,
-          closeTime: candle.time,
+        closedTrades.push({
+          id: `BT-${closedTrades.length + 1}`,
+          openTime: activePosition.openTimeStr,
+          closeTime: timeStr,
+          asset: activePosition.asset,
+          type: activePosition.type,
+          entryPrice: Number(activePosition.entryPrice.toFixed(2)),
+          exitPrice: Number(exitPrice.toFixed(2)),
+          amount: Number(activePosition.amount.toFixed(4)),
+          pnl: Number(pnl.toFixed(2)),
+          pnlPct: Number(((pnl / (activePosition.entryPrice * activePosition.amount)) * 100).toFixed(2)),
           reason: exitReason,
+          balanceAfter: Number(currentBalance.toFixed(2)),
         });
 
         activePosition = null;
       }
     }
 
-    // Evaluate strategy signal if no active position
-    if (!activePosition) {
-      const evaluation = evaluateStrategy(historicalSlice, strategyId, params);
-      if (evaluation.signal === 'BUY' || evaluation.signal === 'SELL') {
-        const positionCapital = balance * (tradeSizePct / 100);
-        const amount = positionCapital / price;
-
-        const slPrice = evaluation.signal === 'BUY' 
-          ? price * (1 - slPct / 100) 
-          : price * (1 + slPct / 100);
-        
-        const tpPrice = evaluation.signal === 'BUY'
-          ? price * (1 + tpPct / 100)
-          : price * (1 - tpPct / 100);
-
-        activePosition = {
-          type: evaluation.signal,
-          entryPrice: price,
-          amount,
-          sl: slPrice,
-          tp: tpPrice,
-          openTime: candle.time,
-        };
-      }
+    // Track peak portfolio balance and true portfolio equity drawdown %
+    if (currentBalance > peakBalance) {
+      peakBalance = currentBalance;
     }
-
-    // Track equity & drawdown
-    const currentEquity = activePosition 
-      ? balance + (activePosition.type === 'BUY' ? (price - activePosition.entryPrice) * activePosition.amount : (activePosition.entryPrice - price) * activePosition.amount)
-      : balance;
-
-    if (currentEquity > maxBalance) {
-      maxBalance = currentEquity;
-    }
-    const currentDrawdown = ((maxBalance - currentEquity) / maxBalance) * 100;
-    if (currentDrawdown > maxDrawdown) {
-      maxDrawdown = currentDrawdown;
+    const currentDrawdown = ((peakBalance - currentBalance) / peakBalance) * 100;
+    if (currentDrawdown > maxDrawdownPct) {
+      maxDrawdownPct = currentDrawdown;
     }
 
     equityCurve.push({
-      time: candle.time,
-      equity: Number(currentEquity.toFixed(2)),
+      time: currentCandle.time,
+      balance: Number(currentBalance.toFixed(2)),
     });
+
+    // 2. Evaluate Strategy Signal for potential entry if no position is open
+    // (In Intraday Mode, do NOT open new trades after 3:00 PM IST)
+    const isLateForIntradayEntry = isIntradayMode && hours === 15 && minutes >= 0;
+
+    if (!activePosition && !isLateForIntradayEntry) {
+      const evalResult = evaluateStrategy(historicalSlice, strategyKey);
+
+      if (
+        (evalResult.signal === 'BUY' || evalResult.signal === 'SELL') &&
+        evalResult.confidence >= 65
+      ) {
+        const tradeCapital = currentBalance * (tradeCapitalPct / 100);
+        if (tradeCapital >= 10) {
+          const amount = tradeCapital / price;
+          const sl = evalResult.signal === 'BUY'
+            ? price * (1 - stopLossPct / 100)
+            : price * (1 + stopLossPct / 100);
+          const tp = evalResult.signal === 'BUY'
+            ? price * (1 + takeProfitPct / 100)
+            : price * (1 - takeProfitPct / 100);
+
+          currentBalance -= tradeCapital;
+
+          activePosition = {
+            type: evalResult.signal,
+            entryPrice: price,
+            amount,
+            sl,
+            tp,
+            openTimeStr: timeStr,
+            openDateStr: dayDateStr,
+            asset: 'STOCK',
+          };
+        }
+      }
+    }
   }
 
-  // Force close position at the end of backtest if still open
+  // Force close remaining open position at end of backtest dataset
   if (activePosition) {
     const lastCandle = candles[candles.length - 1];
-    const price = lastCandle.close;
-    const { type, entryPrice, amount, openTime } = activePosition;
-    const pnl = type === 'BUY' ? (price - entryPrice) * amount : (entryPrice - price) * amount;
-    balance += pnl;
-    totalTrades++;
-    if (pnl > 0) winningTrades++;
-    else losingTrades++;
+    const exitPrice = lastCandle.close;
+    const timeStr = new Date(lastCandle.time * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
 
-    trades.push({
-      id: `BT-${totalTrades}`,
-      type,
-      entryPrice,
-      exitPrice: price,
-      amount,
-      pnl,
-      pnlPct: (pnl / (entryPrice * amount)) * 100,
-      openTime,
-      closeTime: lastCandle.time,
-      reason: 'End of Backtest Period',
+    const pnl = activePosition.type === 'BUY'
+      ? (exitPrice - activePosition.entryPrice) * activePosition.amount
+      : (activePosition.entryPrice - exitPrice) * activePosition.amount;
+
+    const returnedCapital = activePosition.entryPrice * activePosition.amount + pnl;
+    currentBalance += returnedCapital;
+
+    if (pnl > 0) {
+      winCount++;
+      grossProfit += pnl;
+    } else {
+      lossCount++;
+      grossLoss += Math.abs(pnl);
+    }
+
+    closedTrades.push({
+      id: `BT-${closedTrades.length + 1}`,
+      openTime: activePosition.openTimeStr,
+      closeTime: timeStr,
+      asset: activePosition.asset,
+      type: activePosition.type,
+      entryPrice: Number(activePosition.entryPrice.toFixed(2)),
+      exitPrice: Number(exitPrice.toFixed(2)),
+      amount: Number(activePosition.amount.toFixed(4)),
+      pnl: Number(pnl.toFixed(2)),
+      pnlPct: Number(((pnl / (activePosition.entryPrice * activePosition.amount)) * 100).toFixed(2)),
+      reason: 'Backtest Dataset End Square Off',
+      balanceAfter: Number(currentBalance.toFixed(2)),
     });
   }
 
-  const netProfit = balance - initialCapital;
+  const totalTrades = winCount + lossCount;
+  const winRatePct = totalTrades > 0 ? (winCount / totalTrades) * 100 : 0;
+  const netProfit = currentBalance - initialCapital;
   const netProfitPct = (netProfit / initialCapital) * 100;
-  const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
-  const profitFactor = losingTrades === 0 && winningTrades > 0 ? 99 : (winningTrades / Math.max(1, losingTrades));
+  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : grossProfit > 0 ? 99.9 : 0;
+  const avgTradeReturn = totalTrades > 0 ? netProfit / totalTrades : 0;
+  const totalDays = Math.max(1, uniqueDaysSet.size);
+  const avgTradesPerDay = (totalTrades / totalDays).toFixed(1);
 
   return {
-    initialCapital,
-    finalBalance: Number(balance.toFixed(2)),
-    netProfit: Number(netProfit.toFixed(2)),
-    netProfitPct: Number(netProfitPct.toFixed(2)),
-    totalTrades,
-    winningTrades,
-    losingTrades,
-    winRate: Number(winRate.toFixed(1)),
-    maxDrawdown: Number(maxDrawdown.toFixed(2)),
-    profitFactor: Number(profitFactor.toFixed(2)),
-    trades,
+    success: true,
+    trades: closedTrades,
     equityCurve,
+    metrics: {
+      initialCapital,
+      finalBalance: Number(currentBalance.toFixed(2)),
+      netProfit: Number(netProfit.toFixed(2)),
+      netProfitPct: Number(netProfitPct.toFixed(2)),
+      winRatePct: Number(winRatePct.toFixed(1)),
+      totalTrades,
+      winCount,
+      lossCount,
+      profitFactor: Number(profitFactor.toFixed(2)),
+      maxDrawdownPct: Number(maxDrawdownPct.toFixed(2)),
+      avgTradeReturn: Number(avgTradeReturn.toFixed(2)),
+      totalDays,
+      avgTradesPerDay,
+      isIntradayMode,
+    },
   };
 }

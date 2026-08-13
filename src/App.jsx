@@ -4,9 +4,9 @@ import Navbar from './components/Navbar';
 import TradingChart from './components/TradingChart';
 import SignalPanel from './components/SignalPanel';
 import PaperTradingPanel from './components/PaperTradingPanel';
-import BacktestModal from './components/BacktestModal';
 import EducationalGuide from './components/EducationalGuide';
 import AccountLedgerModal from './components/AccountLedgerModal';
+import BacktestPage from './components/BacktestPage';
 
 import { fetchHistoricalCandles, subscribeLiveKline } from './services/marketData';
 import { evaluateStrategy } from './services/strategyEngine';
@@ -14,18 +14,25 @@ import {
   fetchMongoDBAccount,
   openPositionMongoDB,
   closePositionMongoDB,
-  topUpTokensMongoDB,
   resetAccountMongoDB,
   DEFAULT_ACCOUNT 
 } from './services/accountService';
 
 export default function App() {
+  const [currentView, setCurrentView] = useState('DASHBOARD'); // 'DASHBOARD' or 'BACKTEST'
+
   const [selectedAsset, setSelectedAsset] = useState('RELIANCE');
   const [selectedTimeframe, setSelectedTimeframe] = useState('1m');
   const [candles, setCandles] = useState([]);
   const [currentPrice, setCurrentPrice] = useState(0);
   const [priceChange24h, setPriceChange24h] = useState(0);
   const [isLiveConnection, setIsLiveConnection] = useState(true);
+
+  // Per-Stock Flagged Bot Target Watchlist (Starts EMPTY by default - User explicitly flags stocks!)
+  const [botTargetStocks, setBotTargetStocks] = useState([]);
+
+  // Loaded Candle Asset Guard to prevent race condition SL/TP triggers
+  const [loadedCandleAsset, setLoadedCandleAsset] = useState('RELIANCE');
 
   const [selectedStrategy, setSelectedStrategy] = useState('MULTI_CONFLUENCE');
   const [analysis, setAnalysis] = useState({
@@ -42,24 +49,35 @@ export default function App() {
 
   // Account & Token Ledger State (Synced with MongoDB)
   const [account, setAccount] = useState(DEFAULT_ACCOUNT);
-  const [isMongoConnected, setIsMongoConnected] = useState(false);
-
   const [autoBotEnabled, setAutoBotEnabled] = useState(false);
 
   // Modals
-  const [isBacktestOpen, setIsBacktestOpen] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
 
-  const lastSignalRef = useRef(null);
+  // Lock Guard to prevent double execution for any asset
+  const isExecutingRef = useRef(new Set());
 
-  // Load MongoDB Account State on Mount
+  // Toggle Bot Target Flag for any stock & AUTO-ENABLE Bot when flagging!
+  const handleToggleBotTargetStock = (symbolStr) => {
+    const symbol = symbolStr.toUpperCase();
+    setBotTargetStocks((prev) => {
+      const isAdding = !prev.includes(symbol);
+      if (isAdding) {
+        setAutoBotEnabled(true); // Automatically turn ALGO BOT ON when flagging a stock!
+        return [...prev, symbol];
+      } else {
+        return prev.filter((s) => s !== symbol);
+      }
+    });
+  };
+
+  // Load MongoDB Account State on Mount (Persists across page refreshes)
   useEffect(() => {
     async function initAccount() {
       const res = await fetchMongoDBAccount();
       if (res && res.account) {
         setAccount(res.account);
-        setIsMongoConnected(res.success);
       }
     }
     initAccount();
@@ -72,6 +90,7 @@ export default function App() {
       const res = await fetchHistoricalCandles(selectedAsset, selectedTimeframe, 200);
       if (isMounted && res.candles && res.candles.length > 0) {
         setCandles(res.candles);
+        setLoadedCandleAsset(selectedAsset);
         const last = res.candles[res.candles.length - 1];
         setCurrentPrice(last.close);
 
@@ -88,7 +107,7 @@ export default function App() {
     };
   }, [selectedAsset, selectedTimeframe]);
 
-  // Subscribe to Real-Time Market Stream
+  // Subscribe to Real-Time Market Stream for currently selected asset
   useEffect(() => {
     const unsubscribe = subscribeLiveKline(
       selectedAsset,
@@ -125,43 +144,137 @@ export default function App() {
     return () => unsubscribe();
   }, [selectedAsset, selectedTimeframe]);
 
-  // Strategy Signal Evaluator & Position Monitor
+  // Update Strategy Signal Display & Perform Real-Time Signal Reversal / SL/TP Monitoring
   useEffect(() => {
-    if (!candles || candles.length < 30) return;
+    if (!candles || candles.length < 25 || loadedCandleAsset.toUpperCase() !== selectedAsset.toUpperCase()) {
+      return;
+    }
 
     const evalResult = evaluateStrategy(candles, selectedStrategy);
     setAnalysis(evalResult);
 
     const price = currentPrice || evalResult.recommendedEntry;
+    const symbolKey = selectedAsset.toUpperCase();
+    const isFlagged = botTargetStocks.includes(symbolKey);
 
-    // Check if new signal fired
-    if (
-      (evalResult.signal === 'BUY' || evalResult.signal === 'SELL') &&
-      evalResult.confidence >= 75 &&
-      lastSignalRef.current !== `${evalResult.signal}-${candles[candles.length - 1].time}`
-    ) {
-      lastSignalRef.current = `${evalResult.signal}-${candles[candles.length - 1].time}`;
+    // REAL-TIME SIGNAL REVERSAL FOR VIEWED STOCK
+    if (autoBotEnabled && isFlagged && !isExecutingRef.current.has(symbolKey)) {
+      const existingPos = account.positions.find(
+        (p) => p.asset.toUpperCase() === symbolKey
+      );
 
-      setSignalsHistory((prev) => [
-        ...prev,
-        {
-          time: candles[candles.length - 1].time,
-          type: evalResult.signal,
-          price,
-        },
-      ]);
-
-      if (autoBotEnabled) {
-        executeBotTrade(evalResult.signal, price, evalResult.stopLoss, evalResult.takeProfit);
+      if (
+        (evalResult.signal === 'BUY' || evalResult.signal === 'SELL') &&
+        evalResult.confidence >= 70
+      ) {
+        // Case 1: No active position -> Open position!
+        if (!existingPos) {
+          if (account.positions.length < 10) {
+            isExecutingRef.current.add(symbolKey);
+            executeBotTradeForAsset(
+              symbolKey,
+              evalResult.signal,
+              price,
+              evalResult.stopLoss,
+              evalResult.takeProfit
+            ).finally(() => isExecutingRef.current.delete(symbolKey));
+          }
+        }
+        // Case 2: Active position exists, BUT signal reversed -> Flip trade immediately!
+        else if (existingPos.type !== evalResult.signal) {
+          isExecutingRef.current.add(symbolKey);
+          (async () => {
+            await closePositionMongoDB(
+              existingPos.id,
+              price,
+              `Signal Reversed to ${evalResult.signal} 🔄`
+            );
+            await executeBotTradeForAsset(
+              symbolKey,
+              evalResult.signal,
+              price,
+              evalResult.stopLoss,
+              evalResult.takeProfit
+            );
+          })().finally(() => isExecutingRef.current.delete(symbolKey));
+        }
       }
     }
 
     checkPositionSLTP(price);
-  }, [candles, currentPrice, selectedStrategy, autoBotEnabled]);
+  }, [candles, currentPrice, selectedStrategy, selectedAsset, loadedCandleAsset, account.positions, autoBotEnabled, botTargetStocks]);
 
-  // Execute Bot Trade & Sync to MongoDB
-  const executeBotTrade = async (type, price, sl, tp) => {
-    if (account.positions.length >= 4) return;
+  // 🤖 BACKGROUND MULTI-STOCK BOT SCANNER: Handles all other non-viewed flagged stocks
+  useEffect(() => {
+    if (!autoBotEnabled || botTargetStocks.length === 0) return;
+
+    const runBackgroundScanPass = async () => {
+      for (const bgAsset of botTargetStocks) {
+        const symbolKey = bgAsset.toUpperCase();
+        if (symbolKey === selectedAsset.toUpperCase()) continue; // Handled by real-time viewer effect above
+
+        if (isExecutingRef.current.has(symbolKey)) continue;
+
+        try {
+          isExecutingRef.current.add(symbolKey);
+
+          const res = await fetchHistoricalCandles(symbolKey, selectedTimeframe, 60);
+          if (res && res.candles && res.candles.length >= 25) {
+            const evalResult = evaluateStrategy(res.candles, selectedStrategy);
+
+            if (
+              (evalResult.signal === 'BUY' || evalResult.signal === 'SELL') &&
+              evalResult.confidence >= 70
+            ) {
+              const lastCandle = res.candles[res.candles.length - 1];
+              const price = lastCandle.close;
+
+              const existingPos = account.positions.find(
+                (p) => p.asset.toUpperCase() === symbolKey
+              );
+
+              if (!existingPos) {
+                if (account.positions.length < 10) {
+                  await executeBotTradeForAsset(
+                    symbolKey,
+                    evalResult.signal,
+                    price,
+                    evalResult.stopLoss,
+                    evalResult.takeProfit
+                  );
+                }
+              } else if (existingPos.type !== evalResult.signal) {
+                await closePositionMongoDB(
+                  existingPos.id,
+                  price,
+                  `Signal Reversed to ${evalResult.signal} 🔄`
+                );
+                await executeBotTradeForAsset(
+                  symbolKey,
+                  evalResult.signal,
+                  price,
+                  evalResult.stopLoss,
+                  evalResult.takeProfit
+                );
+              }
+            }
+          }
+        } catch (e) {
+        } finally {
+          isExecutingRef.current.delete(symbolKey);
+        }
+      }
+    };
+
+    runBackgroundScanPass();
+    const backgroundScanInterval = setInterval(runBackgroundScanPass, 3000);
+
+    return () => clearInterval(backgroundScanInterval);
+  }, [autoBotEnabled, account.positions, botTargetStocks, selectedTimeframe, selectedStrategy, selectedAsset]);
+
+  // Execute Bot Trade for Any Asset & Sync to MongoDB
+  const executeBotTradeForAsset = async (targetAsset, type, price, sl, tp) => {
+    if (account.positions.length >= 10) return;
     const tradeCapital = account.tokenBalance * 0.25;
     if (tradeCapital < 10) return;
 
@@ -170,12 +283,12 @@ export default function App() {
 
     const posData = {
       positionId,
-      asset: selectedAsset,
+      asset: targetAsset.toUpperCase(),
       type,
       entryPrice: price,
       amount,
-      sl: sl || (type === 'BUY' ? price * 0.99 : price * 1.01),
-      tp: tp || (type === 'BUY' ? price * 1.02 : price * 0.98),
+      sl: sl || (type === 'BUY' ? price * 0.992 : price * 1.008), // 0.8% SL
+      tp: tp || (type === 'BUY' ? price * 1.020 : price * 0.980), // 2.0% TP (1 : 2.5 RR)
       isBot: true,
     };
 
@@ -185,11 +298,16 @@ export default function App() {
     }
   };
 
-  // Monitor SL & TP Hits & Sync to MongoDB
+  // Monitor SL & TP Hits ONLY for positions matching the currently active stock symbol
   const checkPositionSLTP = async (price) => {
     if (!account.positions || account.positions.length === 0) return;
+    if (loadedCandleAsset.toUpperCase() !== selectedAsset.toUpperCase()) return;
 
-    for (const pos of account.positions) {
+    const matchingPositions = account.positions.filter(
+      (p) => p.asset.toUpperCase() === selectedAsset.toUpperCase()
+    );
+
+    for (const pos of matchingPositions) {
       let triggerReason = null;
       let exitPrice = price;
 
@@ -263,7 +381,7 @@ export default function App() {
     const pos = account.positions.find((p) => p.id === positionId);
     if (!pos) return;
 
-    const price = currentPrice;
+    const price = pos.asset.toUpperCase() === selectedAsset.toUpperCase() ? currentPrice : pos.entryPrice;
     const pnl = pos.type === 'BUY'
       ? (price - pos.entryPrice) * pos.amount
       : (pos.entryPrice - price) * pos.amount;
@@ -298,6 +416,16 @@ export default function App() {
     lossCount: account.lossCount,
   };
 
+  // Render Backtesting Studio View
+  if (currentView === 'BACKTEST') {
+    return (
+      <BacktestPage
+        onBackToDashboard={() => setCurrentView('DASHBOARD')}
+      />
+    );
+  }
+
+  // Render Main Dashboard View
   return (
     <div className="min-h-screen bg-[#0a0e17] text-white font-sans pb-8">
       {/* Top Navigation */}
@@ -309,13 +437,14 @@ export default function App() {
         currentPrice={currentPrice}
         priceChange24h={priceChange24h}
         isLiveConnection={isLiveConnection}
-        onOpenBacktest={() => setIsBacktestOpen(true)}
+        onOpenBacktest={() => setCurrentView('BACKTEST')}
         onOpenGuide={() => setIsGuideOpen(true)}
         onOpenAccountModal={() => setIsAccountModalOpen(true)}
         onResetWallet={handleResetWallet}
         autoBotEnabled={autoBotEnabled}
         setAutoBotEnabled={setAutoBotEnabled}
         account={account}
+        botTargetStocks={botTargetStocks}
       />
 
       {/* Main Grid Workspace */}
@@ -339,6 +468,9 @@ export default function App() {
             analysis={analysis}
             currentPrice={currentPrice}
             autoBotEnabled={autoBotEnabled}
+            selectedAsset={selectedAsset}
+            botTargetStocks={botTargetStocks}
+            onToggleBotTargetStock={handleToggleBotTargetStock}
           />
         </div>
 
@@ -348,21 +480,17 @@ export default function App() {
             portfolio={portfolioAdapter}
             currentPrice={currentPrice}
             selectedAsset={selectedAsset}
+            onSelectAsset={setSelectedAsset}
             onExecuteManualTrade={handleExecuteManualTrade}
             onClosePosition={handleClosePosition}
+            botTargetStocks={botTargetStocks}
+            onToggleBotTargetStock={handleToggleBotTargetStock}
           />
         </div>
 
       </main>
 
       {/* Modals */}
-      <BacktestModal
-        isOpen={isBacktestOpen}
-        onClose={() => setIsBacktestOpen(false)}
-        candles={candles}
-        selectedAsset={selectedAsset}
-      />
-
       <EducationalGuide
         isOpen={isGuideOpen}
         onClose={() => setIsGuideOpen(false)}

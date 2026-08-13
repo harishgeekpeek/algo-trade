@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { POPULAR_INDIAN_ASSETS, TIMEFRAMES, searchStockLive } from '../services/marketData';
+import { POPULAR_INDIAN_ASSETS, TIMEFRAMES, searchStockLive, getMarketStatus } from '../services/marketData';
 import { 
   Search, 
   Play, 
@@ -8,7 +8,9 @@ import {
   Bot, 
   User,
   Check,
-  Loader2
+  Loader2,
+  Clock,
+  Star
 } from 'lucide-react';
 
 export default function Navbar({
@@ -26,12 +28,16 @@ export default function Navbar({
   autoBotEnabled,
   setAutoBotEnabled,
   account,
+  botTargetStocks = [],
 }) {
   const [searchInput, setSearchInput] = useState('');
   const [suggestions, setSuggestions] = useState(POPULAR_INDIAN_ASSETS);
   const [showDropdown, setShowDropdown] = useState(false);
   const [isLoadingSearch, setIsLoadingSearch] = useState(false);
   const dropdownRef = useRef(null);
+
+  // Market Open / Closed Status
+  const marketStatus = getMarketStatus(selectedAsset);
 
   // Debounced Live Yahoo Search API Integration
   useEffect(() => {
@@ -83,17 +89,43 @@ export default function Navbar({
     <header className="glass-panel border-b border-gray-800 px-4 py-3 sticky top-0 z-40 mb-4">
       <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
         
-        {/* Brand & Logo */}
+        {/* Brand & Title (ALGOTRADER) */}
         <div className="flex items-center gap-3">
-          <div className="p-2 rounded-xl bg-gradient-to-tr from-orange-500 via-white to-green-600 text-gray-900 shadow-lg shadow-orange-500/20 font-bold">
-            🇮🇳
-          </div>
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="font-extrabold text-lg text-white tracking-wide">INDIAN<span className="text-orange-500">ALGO</span><span className="text-emerald-400">TRADER</span></h1>
-              <span className="badge badge-amber">NSE Real Search</span>
+              <h1 className="font-extrabold text-lg text-white tracking-wide">
+                <span className="text-orange-500">ALGO</span><span className="text-emerald-400">TRADER</span>
+              </h1>
+              
+              {/* Live Market Open / Closed Status Badge */}
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
+                marketStatus.isOpen 
+                  ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40 animate-pulse'
+                  : 'bg-red-500/20 text-red-400 border-red-500/40'
+              }`}>
+                <Clock size={11} />
+                {marketStatus.statusText}
+              </span>
             </div>
-            <p className="text-xs text-gray-400 hidden sm:block">Analyze & Bot Trade Any Indian Stock / Index</p>
+
+            {/* Active Flagged Bot Target Badges */}
+            <div className="flex items-center gap-1 mt-1 text-[10px] text-gray-400">
+              <span>Bot Targets:</span>
+              {botTargetStocks.length === 0 ? (
+                <span className="text-gray-500 italic">None flagged</span>
+              ) : (
+                botTargetStocks.map((sym) => (
+                  <button
+                    key={sym}
+                    onClick={() => setSelectedAsset(sym)}
+                    className="px-1.5 py-0.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 rounded font-mono font-bold hover:bg-emerald-500/20 transition flex items-center gap-0.5"
+                  >
+                    <Star size={9} className="fill-emerald-400" />
+                    <span>{sym}</span>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
         </div>
 
@@ -109,7 +141,7 @@ export default function Navbar({
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onFocus={() => setShowDropdown(true)}
-                className="bg-gray-900/90 text-white text-xs font-semibold border border-gray-700 rounded-lg pl-8 pr-8 py-1.5 w-64 sm:w-72 focus:outline-none focus:border-orange-500 placeholder-gray-500 transition font-mono"
+                className="bg-gray-900/90 text-white text-xs font-semibold border border-gray-700 rounded-lg pl-8 pr-8 py-1.5 w-60 sm:w-64 focus:outline-none focus:border-orange-500 placeholder-gray-500 transition font-mono"
               />
               <Search size={14} className="absolute left-2.5 text-gray-400 pointer-events-none" />
               {isLoadingSearch && (
@@ -126,6 +158,7 @@ export default function Navbar({
                 </div>
                 {suggestions.map((item) => {
                   const isSelected = item.symbol.toUpperCase() === selectedAsset.toUpperCase();
+                  const isFlagged = botTargetStocks.includes(item.symbol.toUpperCase());
                   return (
                     <button
                       key={item.symbol}
@@ -136,7 +169,10 @@ export default function Navbar({
                     >
                       <div className="flex items-center gap-2 overflow-hidden pr-2">
                         {isSelected && <Check size={14} className="text-orange-400 shrink-0" />}
-                        <span className="font-bold font-mono text-orange-400 shrink-0">{item.symbol}</span>
+                        <span className="font-bold font-mono text-orange-400 shrink-0 flex items-center gap-1">
+                          {isFlagged && <Star size={11} className="fill-emerald-400 text-emerald-400" />}
+                          {item.symbol}
+                        </span>
                         <span className="text-[11px] text-gray-300 truncate">{item.name}</span>
                       </div>
                       <span className="badge badge-blue text-[9px] uppercase shrink-0">{item.category || 'NSE'}</span>
@@ -154,7 +190,7 @@ export default function Navbar({
               onChange={(e) => setSelectedAsset(e.target.value.toUpperCase())}
               className="bg-gray-900/90 text-white text-xs font-semibold border border-gray-700 rounded-lg px-3 py-1.5 pr-8 appearance-none focus:outline-none focus:border-orange-500 cursor-pointer hover:border-gray-600 transition"
             >
-              <optgroup label="Popular NSE Stocks & Indices">
+              <optgroup label="Popular Stocks & Indices">
                 {POPULAR_INDIAN_ASSETS.map((asset) => (
                   <option key={asset.symbol} value={asset.symbol}>
                     {asset.symbol} - {asset.name}
@@ -232,7 +268,7 @@ export default function Navbar({
           <button
             onClick={onOpenBacktest}
             className="btn-secondary text-xs"
-            title="Test strategy on historical market data"
+            title="Quantitative Backtesting Studio"
           >
             <Play size={14} className="text-blue-400" />
             <span className="hidden sm:inline">Backtest</span>
@@ -242,7 +278,7 @@ export default function Navbar({
           <button
             onClick={onOpenGuide}
             className="btn-secondary text-xs"
-            title="Beginner's Indian Trading Guide"
+            title="Beginner's Trading Guide"
           >
             <BookOpen size={14} className="text-amber-400" />
             <span className="hidden sm:inline">Guide</span>
