@@ -1,612 +1,511 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
-  createChart, 
-  ColorType, 
-  CandlestickSeries, 
-  createSeriesMarkers 
-} from 'lightweight-charts';
-import { 
-  Search, 
+  ArrowLeft, 
   Play, 
   Calendar, 
-  BarChart2, 
-  Download, 
-  Loader2, 
-  CheckCircle, 
+  Search, 
   TrendingUp, 
   TrendingDown, 
-  Sliders, 
-  ArrowLeft,
-  Check,
-  Zap,
-  ShieldAlert,
-  Award,
-  Clock,
-  Briefcase
+  DollarSign, 
+  Percent, 
+  Download, 
+  Zap, 
+  ShieldCheck, 
+  Clock, 
+  CheckCircle,
+  HelpCircle,
+  Receipt
 } from 'lucide-react';
-import { runBacktest } from '../services/backtester';
-import { POPULAR_INDIAN_ASSETS, TIMEFRAMES, searchStockLive } from '../services/marketData';
+import { createChart } from 'lightweight-charts';
+import { fetchHistoricalCandles, searchStockLive } from '../services/marketData';
+import { STRATEGIES } from '../services/strategyEngine';
+import { runBacktest, BACKTEST_PRESETS } from '../services/backtester';
 
 export default function BacktestPage({ onBackToDashboard }) {
-  // Asset & Search State
+  const [symbolInput, setSymbolInput] = useState('RELIANCE');
   const [selectedAsset, setSelectedAsset] = useState('RELIANCE');
-  const [searchInput, setSearchInput] = useState('');
-  const [suggestions, setSuggestions] = useState(POPULAR_INDIAN_ASSETS);
-  const [showDropdown, setShowDropdown] = useState(false);
-  const [isLoadingSearch, setIsLoadingSearch] = useState(false);
-  const dropdownRef = useRef(null);
+  const [searchResults, setSearchResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
 
-  // Date Range State (Default: Last 30 Days)
-  const todayStr = new Date().toISOString().split('T')[0];
-  const thirtyDaysAgoStr = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const [selectedPreset, setSelectedPreset] = useState('30d');
+  const [selectedTimeframe, setSelectedTimeframe] = useState('15m');
+  const [selectedStrategy, setSelectedStrategy] = useState('MULTI_CONFLUENCE');
 
-  const [startDate, setStartDate] = useState(thirtyDaysAgoStr);
-  const [endDate, setEndDate] = useState(todayStr);
-  const [timeframe, setTimeframe] = useState('1m');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
 
-  // Intraday vs Swing Mode Toggle
-  const [isIntradayMode, setIsIntradayMode] = useState(true);
-
-  // Strategy & Risk Parameters
-  const [strategyKey, setStrategyKey] = useState('MULTI_CONFLUENCE');
   const [initialCapital, setInitialCapital] = useState(100000);
-  const [tradeCapitalPct, setTradeCapitalPct] = useState(25);
-  const [stopLossPct, setStopLossPct] = useState(1.0);
+  const [allocationPct, setAllocationPct] = useState(10); // 10% allocation per position
+  const [stopLossPct, setStopLossPct] = useState(0.8);
   const [takeProfitPct, setTakeProfitPct] = useState(2.0);
+  const [isIntradayMode, setIsIntradayMode] = useState(true);
+  const [includeCosts, setIncludeCosts] = useState(true); // Taxes & Slippage
 
-  // Backtest State
-  const [isLoading, setIsLoading] = useState(false);
-  const [results, setResults] = useState(null);
+  const [isRunning, setIsRunning] = useState(false);
+  const [backtestResults, setBacktestResults] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
 
-  // Chart References
   const chartContainerRef = useRef(null);
-  const chartRef = useRef(null);
-  const candleSeriesRef = useRef(null);
+  const chartInstanceRef = useRef(null);
 
-  // Search Autocomplete Effect
+  // Initialize date range based on 30-day preset on mount
   useEffect(() => {
-    const query = searchInput.trim();
-    if (!query) {
-      setSuggestions(POPULAR_INDIAN_ASSETS);
-      setIsLoadingSearch(false);
-      return;
-    }
-
-    setIsLoadingSearch(true);
-    const handler = setTimeout(async () => {
-      const res = await searchStockLive(query);
-      setSuggestions(res);
-      setIsLoadingSearch(false);
-      setShowDropdown(true);
-    }, 250);
-
-    return () => clearTimeout(handler);
-  }, [searchInput]);
-
-  // Close dropdown when clicking outside
-  useEffect(() => {
-    function handleClickOutside(event) {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target)) {
-        setShowDropdown(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
-
-  // Preset Date Range Helper
-  const applyPresetDate = (days) => {
     const end = new Date();
-    const start = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    const start = new Date();
+    start.setDate(end.getDate() - 30);
+
     setEndDate(end.toISOString().split('T')[0]);
     setStartDate(start.toISOString().split('T')[0]);
-  };
+  }, []);
 
-  // Run Real Yahoo Finance Intraday Backtest
+  // Stock Autocomplete Search
+  useEffect(() => {
+    if (!symbolInput || symbolInput.trim().length < 2) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setIsSearching(true);
+      const res = await searchStockLive(symbolInput);
+      setSearchResults(res.results || []);
+      setIsSearching(false);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [symbolInput]);
+
+  // Execute Backtest Function
   const handleExecuteBacktest = async () => {
-    setIsLoading(true);
-    setResults(null);
+    setIsRunning(true);
+    setErrorMessage('');
+    setBacktestResults(null);
 
     try {
-      const startMs = new Date(startDate).getTime();
-      const endMs = new Date(endDate).getTime() + 86400000;
+      const days = selectedPreset === '7d' ? 7 : selectedPreset === '30d' ? 30 : selectedPreset === '90d' ? 90 : 365;
+      const res = await fetchHistoricalCandles(selectedAsset, selectedTimeframe, days * 15);
 
-      const response = await fetch(
-        `http://localhost:5050/api/market/chart?symbol=${selectedAsset}&timeframe=${timeframe}`
-      );
+      if (!res.candles || res.candles.length < 35) {
+        setErrorMessage(`Insufficient market candles returned for ${selectedAsset}. Try selecting a shorter timeframe or range.`);
+        setIsRunning(false);
+        return;
+      }
 
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data.candles && data.candles.length >= 30) {
-          // Filter candles by custom start and end dates
-          const filteredCandles = data.candles.filter((c) => {
-            const candleMs = c.time * 1000;
-            return candleMs >= startMs && candleMs <= endMs;
-          });
+      const results = runBacktest(res.candles, {
+        symbol: selectedAsset,
+        initialCapital,
+        allocationPct,
+        stopLossPct,
+        takeProfitPct,
+        strategyId: selectedStrategy,
+        isIntradayMode,
+        slippagePct: 0.05,
+        includeCosts,
+      });
 
-          const candlesToUse = filteredCandles.length >= 30 ? filteredCandles : data.candles;
-
-          const btResult = runBacktest({
-            candles: candlesToUse,
-            strategyKey,
-            initialCapital,
-            tradeCapitalPct,
-            stopLossPct,
-            takeProfitPct,
-            isIntradayMode,
-          });
-
-          setResults({ ...btResult, candlesUsed: candlesToUse });
-        } else {
-          setResults({ error: `Not enough historical candle data for ${selectedAsset}.` });
-        }
+      if (!results.success) {
+        setErrorMessage(results.error || 'Backtest failed to execute.');
       } else {
-        setResults({ error: `Failed to fetch Yahoo Finance historical candles for ${selectedAsset}.` });
+        setBacktestResults(results);
+        renderBacktestChart(res.candles, results.trades);
       }
     } catch (err) {
-      setResults({ error: err.message });
+      setErrorMessage(`Execution Error: ${err.message}`);
+    } finally {
+      setIsRunning(false);
     }
-
-    setIsLoading(false);
   };
 
-  // Initialize Canvas Lightweight Chart
-  useEffect(() => {
-    if (!results || !results.candlesUsed || !chartContainerRef.current) return;
+  // Render Lightweight Candlestick Chart with Trade Entry/Exit Markers
+  const renderBacktestChart = (candles, trades) => {
+    if (!chartContainerRef.current) return;
 
-    chartContainerRef.current.innerHTML = '';
+    if (chartInstanceRef.current) {
+      chartInstanceRef.current.remove();
+      chartInstanceRef.current = null;
+    }
 
     const chart = createChart(chartContainerRef.current, {
-      layout: {
-        background: { type: ColorType.Solid, color: '#0f172a' },
-        textColor: '#9ca3af',
-        fontSize: 12,
-        fontFamily: "'JetBrains Mono', monospace",
-      },
-      grid: {
-        vertLines: { color: 'rgba(255, 255, 255, 0.05)' },
-        horzLines: { color: 'rgba(255, 255, 255, 0.05)' },
-      },
-      rightPriceScale: { borderColor: 'rgba(255, 255, 255, 0.1)' },
-      timeScale: { borderColor: 'rgba(255, 255, 255, 0.1)', timeVisible: true },
-      handleScroll: true,
-      handleScale: true,
+      layout: { backgroundColor: '#0f172a', textColor: '#94a3b8' },
+      grid: { vertLines: { color: '#1e293b' }, horzLines: { color: '#1e293b' } },
+      width: chartContainerRef.current.clientWidth,
+      height: 380,
+      timeScale: { timeVisible: true, secondsVisible: false },
     });
 
-    chartRef.current = chart;
-
-    const candleSeries = chart.addSeries(CandlestickSeries, {
+    const candleSeries = chart.addCandlestickSeries({
       upColor: '#10b981',
       downColor: '#ef4444',
       borderVisible: false,
       wickUpColor: '#10b981',
       wickDownColor: '#ef4444',
     });
-    candleSeriesRef.current = candleSeries;
 
-    const sortedCandles = [...results.candlesUsed].sort((a, b) => a.time - b.time);
-    candleSeries.setData(sortedCandles);
+    const formattedCandles = candles.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+    }));
 
-    // Plot Backtest Trade Markers
-    if (results.trades && results.trades.length > 0) {
-      const markers = [];
-      results.trades.forEach((t) => {
-        const matchingCandle = sortedCandles.find((c) => Math.abs(c.time - new Date(t.openTime).getTime() / 1000) < 300);
-        const candleTime = matchingCandle ? matchingCandle.time : sortedCandles[0].time;
+    candleSeries.setData(formattedCandles);
 
+    // Map trade entry markers
+    const markers = [];
+    trades.forEach((t) => {
+      const matchingCandle = candles.find((c) => {
+        const timeStr = c.timeStr || new Date(c.time * 1000).toISOString();
+        return timeStr === t.entryTime;
+      });
+
+      if (matchingCandle) {
         markers.push({
-          time: candleTime,
+          time: matchingCandle.time,
           position: t.type === 'BUY' ? 'belowBar' : 'aboveBar',
           color: t.type === 'BUY' ? '#10b981' : '#ef4444',
           shape: t.type === 'BUY' ? 'arrowUp' : 'arrowDown',
-          text: `${t.type} ₹${t.entryPrice}`,
-        });
-      });
-
-      try {
-        if (typeof createSeriesMarkers === 'function') {
-          createSeriesMarkers(candleSeries, markers);
-        }
-      } catch (e) {}
-    }
-
-    const handleResize = () => {
-      if (chartContainerRef.current && chartRef.current) {
-        chartRef.current.applyOptions({
-          width: chartContainerRef.current.clientWidth,
-          height: chartContainerRef.current.clientHeight,
+          text: `${t.type} @ ₹${t.entryPrice.toFixed(1)}`,
         });
       }
-    };
-
-    window.addEventListener('resize', handleResize);
-    handleResize();
-
-    return () => {
-      window.removeEventListener('resize', handleResize);
-      chart.remove();
-    };
-  }, [results]);
-
-  // Export Backtest CSV Log
-  const handleExportCSV = () => {
-    if (!results || !results.trades || results.trades.length === 0) return;
-
-    let csvContent = 'data:text/csv;charset=utf-8,';
-    csvContent += 'Trade ID,Open Time,Close Time,Type,Entry Price (₹),Exit Price (₹),P&L (₹),P&L (%),Reason,Balance After (₹)\n';
-
-    results.trades.forEach((t) => {
-      csvContent += `"${t.id}","${t.openTime}","${t.closeTime}","${t.type}",${t.entryPrice},${t.exitPrice},${t.pnl},${t.pnlPct},"${t.reason}",${t.balanceAfter}\n`;
     });
 
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', encodeURI(csvContent));
-    downloadAnchor.setAttribute('download', `${selectedAsset}_${isIntradayMode ? 'Intraday' : 'Swing'}_Backtest_${strategyKey}.csv`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
+    candleSeries.setMarkers(markers);
+    chart.timeScale().fitContent();
+    chartInstanceRef.current = chart;
   };
 
-  const metrics = results?.metrics;
+  // Export Backtest CSV Spreadsheet
+  const handleExportCSV = () => {
+    if (!backtestResults || !backtestResults.trades) return;
+    let csv = 'Trade ID,Type,Entry Time,Exit Time,Entry Price (₹),Exit Price (₹),Net PnL (₹),PnL %,Taxes & Fees (₹),Reason\n';
+
+    backtestResults.trades.forEach((t) => {
+      csv += `"${t.id}","${t.type}","${t.entryTime}","${t.exitTime}",${t.entryPrice},${t.exitPrice},${t.netPnl.toFixed(2)},${t.pnlPct.toFixed(2)}%,${t.costs.toFixed(2)},"${t.reason}"\n`;
+    });
+
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${selectedAsset}_Backtest_${selectedStrategy}.csv`;
+    a.click();
+  };
 
   return (
-    <div className="min-h-screen bg-[#0a0e17] text-white font-sans pb-12">
+    <div className="min-h-screen bg-[#070a11] text-white p-4 md:p-6 font-sans">
       
-      {/* Top Header Bar */}
-      <div className="glass-panel border-b border-gray-800 px-6 py-4 sticky top-0 z-40 mb-6">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button
-              onClick={onBackToDashboard}
-              className="p-2 rounded-xl bg-gray-900 border border-gray-800 hover:border-orange-500 text-gray-300 hover:text-white transition flex items-center gap-2 text-xs font-semibold"
-            >
-              <ArrowLeft size={16} />
-              <span>Back to Live Dashboard</span>
-            </button>
-            <div>
-              <h1 className="text-lg font-extrabold text-white flex items-center gap-2">
-                Quantitative Intraday Backtesting Studio
-                <span className="badge badge-amber text-[10px]">Real Yahoo Data</span>
-              </h1>
-              <p className="text-xs text-gray-400">Simulate same-day Intraday trading with mandatory 3:15 PM IST square-off</p>
-            </div>
+      {/* Header Bar */}
+      <header className="max-w-7xl mx-auto flex items-center justify-between pb-6 border-b border-gray-800">
+        <div className="flex items-center gap-4">
+          <button
+            onClick={onBackToDashboard}
+            className="p-2 bg-gray-900 hover:bg-gray-800 text-gray-300 rounded-xl border border-gray-700 transition flex items-center gap-2 text-xs font-bold"
+          >
+            <ArrowLeft size={16} />
+            <span>Back to Live Trading</span>
+          </button>
+          <div>
+            <h1 className="text-xl font-extrabold tracking-tight flex items-center gap-2">
+              <Zap size={22} className="text-orange-500" />
+              Quantitative Historical Backtesting Engine
+            </h1>
+            <p className="text-xs text-gray-400">
+              Simulate intraday MIS and swing strategies over historical Yahoo market candles with slippage & Indian regulatory costs.
+            </p>
           </div>
         </div>
-      </div>
 
-      {/* Main Container */}
-      <div className="max-w-7xl mx-auto px-4 space-y-6">
+        <div className="flex items-center gap-2">
+          <span className="badge badge-amber text-xs font-mono">
+            {isIntradayMode ? '⚡ Intraday MIS (3:15 PM Square-Off)' : '📦 Swing Delivery Mode'}
+          </span>
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-6 pt-6">
         
-        {/* Workspace Configuration Card */}
-        <div className="glass-panel p-6 space-y-6">
-          
-          {/* Trading Style Selector Toggle */}
-          <div className="p-3 bg-gray-900/90 rounded-xl border border-gray-800 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Clock size={16} className="text-orange-400" />
-              <div>
-                <span className="text-xs font-bold text-white block">Backtest Trading Style</span>
-                <span className="text-[10px] text-gray-400">
-                  {isIntradayMode 
-                    ? 'INTRADAY (MIS): Same-Day Square-Off enforced at 3:15 PM IST daily' 
-                    : 'SWING (CNC): Hold positions across multiple days overnight'}
-                </span>
-              </div>
+        {/* Left Column (1 Col): Configuration Control Panel */}
+        <div className="glass-panel p-5 space-y-5 rounded-2xl border border-gray-800 bg-gray-900/60">
+          <h2 className="text-sm font-bold uppercase tracking-wider text-orange-400 flex items-center gap-2">
+            <Zap size={16} /> Backtest Configuration
+          </h2>
+
+          {/* Stock Symbol Autocomplete Search */}
+          <div className="space-y-1.5 relative">
+            <label className="text-xs font-semibold text-gray-300">Target Asset / Ticker</label>
+            <div className="relative">
+              <input
+                type="text"
+                value={symbolInput}
+                onChange={(e) => setSymbolInput(e.target.value)}
+                placeholder="Search stock (e.g. RELIANCE, TCS, INFY)"
+                className="w-full bg-gray-900 border border-gray-700 rounded-xl px-3 py-2 pl-9 text-xs font-mono text-white focus:outline-none focus:border-orange-500"
+              />
+              <Search size={14} className="absolute left-3 top-3 text-gray-400" />
             </div>
 
-            <div className="flex items-center bg-gray-800 p-1 rounded-lg border border-gray-700 font-bold text-xs">
+            {/* Autocomplete Dropdown */}
+            {searchResults.length > 0 && (
+              <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-gray-900 border border-gray-700 rounded-xl shadow-2xl overflow-hidden max-h-48 overflow-y-auto">
+                {searchResults.map((item) => (
+                  <button
+                    key={item.symbol}
+                    onClick={() => {
+                      setSelectedAsset(item.symbol);
+                      setSymbolInput(item.name || item.symbol);
+                      setSearchResults([]);
+                    }}
+                    className="w-full text-left px-3 py-2 text-xs hover:bg-gray-800 transition flex items-center justify-between border-b border-gray-800/50"
+                  >
+                    <div>
+                      <strong className="text-white font-mono">{item.symbol}</strong>
+                      <span className="text-gray-400 block text-[10px]">{item.name}</span>
+                    </div>
+                    <span className="text-[10px] text-orange-400 font-mono">{item.exchange}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Strategy Selection */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-gray-300">Quantitative Strategy</label>
+            <select
+              value={selectedStrategy}
+              onChange={(e) => setSelectedStrategy(e.target.value)}
+              className="w-full bg-gray-900 text-white text-xs border border-gray-700 rounded-xl p-2.5 focus:outline-none focus:border-orange-500 font-semibold"
+            >
+              {STRATEGIES.map((s) => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+          </div>
+
+          {/* Date & Timeframe Presets */}
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold text-gray-300">Quick Time Presets & Interval</label>
+            <div className="grid grid-cols-4 gap-2">
+              {BACKTEST_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  onClick={() => {
+                    setSelectedPreset(p.id);
+                    setSelectedTimeframe(p.interval);
+                  }}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-bold transition border ${
+                    selectedPreset === p.id
+                      ? 'bg-orange-500/20 text-orange-400 border-orange-500'
+                      : 'bg-gray-800 text-gray-400 border-gray-700 hover:text-white'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Mode Switch: Intraday MIS vs Swing */}
+          <div className="p-3 bg-gray-900/80 rounded-xl border border-gray-800 space-y-2">
+            <label className="text-xs font-semibold text-gray-300 block">Execution Mode</label>
+            <div className="grid grid-cols-2 gap-2">
               <button
                 onClick={() => setIsIntradayMode(true)}
-                className={`px-3 py-1.5 rounded-md transition flex items-center gap-1.5 ${
-                  isIntradayMode 
-                    ? 'bg-gradient-to-r from-orange-600 to-amber-600 text-white shadow-sm' 
-                    : 'text-gray-400 hover:text-white'
+                className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 border ${
+                  isIntradayMode
+                    ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500'
+                    : 'bg-gray-800 text-gray-400 border-gray-700'
                 }`}
               >
-                <Zap size={14} />
-                ⚡ Intraday Mode (MIS)
+                <Clock size={14} />
+                <span>Intraday (3:15 PM Square-Off)</span>
               </button>
 
               <button
                 onClick={() => setIsIntradayMode(false)}
-                className={`px-3 py-1.5 rounded-md transition flex items-center gap-1.5 ${
-                  !isIntradayMode 
-                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm' 
-                    : 'text-gray-400 hover:text-white'
+                className={`py-2 px-3 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 border ${
+                  !isIntradayMode
+                    ? 'bg-blue-500/20 text-blue-400 border-blue-500'
+                    : 'bg-gray-800 text-gray-400 border-gray-700'
                 }`}
               >
-                <Briefcase size={14} />
-                🌊 Swing Mode (Delivery)
+                <ShieldCheck size={14} />
+                <span>Swing Delivery</span>
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-xs">
-            
-            {/* 1. Stock / Asset Search Bar */}
-            <div className="space-y-2 relative" ref={dropdownRef}>
-              <label className="text-gray-300 font-bold block">Stock / Asset Ticker</label>
-              <div className="relative">
-                <input
-                  type="text"
-                  placeholder="Search Any Stock (e.g. TCS, INFY, HAL)..."
-                  value={searchInput || selectedAsset}
-                  onChange={(e) => setSearchInput(e.target.value)}
-                  onFocus={() => setShowDropdown(true)}
-                  className="w-full bg-gray-900/90 text-white font-mono font-bold border border-gray-700 rounded-lg pl-8 pr-8 py-2 focus:outline-none focus:border-orange-500"
-                />
-                <Search size={14} className="absolute left-2.5 top-3 text-gray-400 pointer-events-none" />
-                {isLoadingSearch && <Loader2 size={14} className="absolute right-2.5 top-3 text-orange-400 animate-spin" />}
-              </div>
-
-              {/* Suggestions Dropdown */}
-              {showDropdown && suggestions.length > 0 && (
-                <div className="absolute top-full left-0 right-0 mt-1 bg-gray-900 border border-gray-700 rounded-xl shadow-2xl overflow-hidden z-50 max-h-60 overflow-y-auto">
-                  {suggestions.map((item) => {
-                    const isSelected = item.symbol.toUpperCase() === selectedAsset.toUpperCase();
-                    return (
-                      <button
-                        key={item.symbol}
-                        onClick={() => {
-                          setSelectedAsset(item.symbol.toUpperCase());
-                          setSearchInput('');
-                          setShowDropdown(false);
-                        }}
-                        className={`w-full text-left px-3 py-2 hover:bg-gray-800 transition flex items-center justify-between text-xs border-b border-gray-800/50 ${
-                          isSelected ? 'bg-orange-500/10 text-orange-400 font-bold' : 'text-gray-200'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          {isSelected && <Check size={14} className="text-orange-400" />}
-                          <span className="font-mono">{item.symbol}</span>
-                          <span className="text-[11px] text-gray-400 truncate">{item.name}</span>
-                        </div>
-                        <span className="badge badge-blue text-[9px]">{item.category || 'NSE'}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+          {/* Slippage & Transaction Costs Toggle */}
+          <div className="p-3 bg-gray-900/80 rounded-xl border border-gray-800 flex items-center justify-between">
+            <div>
+              <span className="text-xs font-bold text-gray-300 block flex items-center gap-1">
+                <Receipt size={14} className="text-orange-400" />
+                Include Brokerage & STT Taxes
+              </span>
+              <span className="text-[10px] text-gray-400">Includes 0.05% Slippage + Brokerage, STT, Exchange fees</span>
             </div>
-
-            {/* 2. Date Range Pickers & Presets */}
-            <div className="space-y-2 md:col-span-2">
-              <label className="text-gray-300 font-bold block flex items-center justify-between">
-                <span>Historical Date Range</span>
-                <span className="text-[11px] text-orange-400 font-normal">Custom Start → End Date</span>
-              </label>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <span className="text-[10px] text-gray-400 block mb-1">Start Date</span>
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-white font-mono focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-                <div>
-                  <span className="text-[10px] text-gray-400 block mb-1">End Date</span>
-                  <input
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-white font-mono focus:outline-none focus:border-orange-500"
-                  />
-                </div>
-              </div>
-
-              {/* Presets */}
-              <div className="flex items-center gap-1.5 pt-1">
-                <span className="text-[10px] text-gray-400">Quick Presets:</span>
-                <button onClick={() => applyPresetDate(7)} className="px-2 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[10px] font-semibold">7 Days</button>
-                <button onClick={() => applyPresetDate(30)} className="px-2 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[10px] font-semibold">30 Days</button>
-                <button onClick={() => applyPresetDate(90)} className="px-2 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[10px] font-semibold">90 Days</button>
-                <button onClick={() => applyPresetDate(365)} className="px-2 py-0.5 bg-gray-800 hover:bg-gray-700 text-gray-300 rounded text-[10px] font-semibold">1 Year</button>
-              </div>
-            </div>
-
-            {/* 3. Bar Interval & Algorithm */}
-            <div className="space-y-2">
-              <label className="text-gray-300 font-bold block">Bar Interval & Algorithm</label>
-              <select
-                value={timeframe}
-                onChange={(e) => setTimeframe(e.target.value)}
-                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-white font-semibold focus:outline-none focus:border-orange-500 cursor-pointer mb-2"
-              >
-                {TIMEFRAMES.map((t) => (
-                  <option key={t.value} value={t.value}>{t.label} Candlesticks</option>
-                ))}
-              </select>
-
-              <select
-                value={strategyKey}
-                onChange={(e) => setStrategyKey(e.target.value)}
-                className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-white font-semibold focus:outline-none focus:border-orange-500 cursor-pointer"
-              >
-                <option value="MULTI_CONFLUENCE">🎯 Smart Confluence (Multi-Indicator)</option>
-                <option value="EMA_CROSS">⚡ Dual EMA Cross (20 / 50)</option>
-                <option value="RSI_REVERSAL">📊 RSI Reversal</option>
-                <option value="MACD_MOMENTUM">🌊 MACD Momentum</option>
-                <option value="BOLLINGER_BREAKOUT">💥 Bollinger Breakout</option>
-              </select>
-            </div>
-
-            {/* 4. Capital & Risk Allocation */}
-            <div className="md:col-span-4 grid grid-cols-1 sm:grid-cols-4 gap-3 pt-3 border-t border-gray-800/80">
-              <div>
-                <label className="text-[11px] text-gray-400 block mb-1">Starting Capital (₹)</label>
-                <input
-                  type="number"
-                  value={initialCapital}
-                  onChange={(e) => setInitialCapital(Number(e.target.value))}
-                  className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-emerald-400 font-mono font-bold"
-                />
-              </div>
-
-              <div>
-                <label className="text-[11px] text-gray-400 block mb-1">Capital Allocation per Trade (%)</label>
-                <input
-                  type="number"
-                  value={tradeCapitalPct}
-                  onChange={(e) => setTradeCapitalPct(Number(e.target.value))}
-                  className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-white font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="text-[11px] text-gray-400 block mb-1">Stop Loss (SL %)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={stopLossPct}
-                  onChange={(e) => setStopLossPct(Number(e.target.value))}
-                  className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-red-400 font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="text-[11px] text-gray-400 block mb-1">Take Profit (TP %)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={takeProfitPct}
-                  onChange={(e) => setTakeProfitPct(Number(e.target.value))}
-                  className="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-emerald-400 font-mono"
-                />
-              </div>
-            </div>
-
+            <input
+              type="checkbox"
+              checked={includeCosts}
+              onChange={(e) => setIncludeCosts(e.target.checked)}
+              className="w-4 h-4 accent-orange-500 cursor-pointer"
+            />
           </div>
 
-          {/* Action Button */}
+          {/* SL / TP Controls */}
+          <div className="grid grid-cols-2 gap-3 font-mono text-xs">
+            <div>
+              <label className="text-[10px] text-red-400 font-sans block font-semibold">Stop Loss %</label>
+              <input
+                type="number"
+                step="0.1"
+                value={stopLossPct}
+                onChange={(e) => setStopLossPct(parseFloat(e.target.value))}
+                className="w-full bg-gray-900 border border-gray-700 rounded-lg p-2 text-white font-bold"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] text-emerald-400 font-sans block font-semibold">Take Profit % (1:2.5 RR)</label>
+              <input
+                type="number"
+                step="0.1"
+                value={takeProfitPct}
+                onChange={(e) => setTakeProfitPct(parseFloat(e.target.value))}
+                className="w-full bg-gray-900 border border-gray-700 rounded-lg p-2 text-white font-bold"
+              />
+            </div>
+          </div>
+
+          {/* Execute Backtest Button */}
           <button
             onClick={handleExecuteBacktest}
-            disabled={isLoading}
-            className="w-full btn-buy py-3 text-sm font-bold shadow-xl shadow-emerald-500/20 flex items-center justify-center gap-2"
+            disabled={isRunning}
+            className="w-full py-3 bg-gradient-to-r from-orange-500 to-amber-600 hover:from-orange-600 hover:to-amber-700 text-white font-black text-xs uppercase tracking-wider rounded-xl transition shadow-lg shadow-orange-500/20 flex items-center justify-center gap-2"
           >
-            {isLoading ? (
-              <>
-                <Loader2 size={18} className="animate-spin" />
-                <span>Fetching Real Yahoo Finance Data for {selectedAsset} & Executing {isIntradayMode ? 'Intraday' : 'Swing'} Simulation...</span>
-              </>
+            {isRunning ? (
+              <span>Running Backtest...</span>
             ) : (
               <>
-                <Play size={18} />
-                <span>EXECUTE {isIntradayMode ? 'INTRADAY (MIS)' : 'SWING'} BACKTEST ON {selectedAsset} (REAL DATA)</span>
+                <Play size={16} fill="white" />
+                <span>Execute Quant Backtest</span>
               </>
             )}
           </button>
         </div>
 
-        {/* Results Workspace */}
-        {results && (
-          results.error ? (
-            <div className="glass-panel p-6 border-red-500/30 text-red-400 text-sm text-center">
-              {results.error}
+        {/* Right Column (2 Cols): Results & Canvas Chart */}
+        <div className="lg:col-span-2 space-y-6">
+          
+          {/* Error Alert */}
+          {errorMessage && (
+            <div className="p-4 bg-red-500/10 border border-red-500/40 rounded-2xl text-red-400 text-xs font-semibold">
+              ⚠️ {errorMessage}
             </div>
-          ) : (
-            <div className="space-y-6">
-              
-              {/* Analytics Metric Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
-                <div className="glass-panel p-4">
-                  <span className="text-[11px] text-gray-400 font-semibold block uppercase">Net Profit / Loss</span>
-                  <span className={`text-xl font-extrabold font-mono ${metrics.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                    {metrics.netProfit >= 0 ? '+' : ''}₹{metrics.netProfit.toLocaleString('en-IN')}
-                    <span className="text-xs ml-1 font-normal">({metrics.netProfitPct}%)</span>
+          )}
+
+          {/* Performance Summary Metrics Cards */}
+          {backtestResults && backtestResults.summary && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 font-mono">
+                
+                <div className="p-3.5 bg-gray-900/80 rounded-xl border border-gray-800">
+                  <span className="text-[10px] text-gray-400 font-sans uppercase font-semibold block">Net Profit (After Costs)</span>
+                  <span className={`text-base font-black ${backtestResults.summary.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                    ₹{backtestResults.summary.netProfit.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  </span>
+                  <span className="text-[10px] text-gray-400 block font-sans">
+                    ({backtestResults.summary.netProfitPct.toFixed(2)}% Return)
                   </span>
                 </div>
 
-                <div className="glass-panel p-4">
-                  <span className="text-[11px] text-gray-400 font-semibold block uppercase">Win Rate %</span>
-                  <span className="text-xl font-extrabold text-orange-400 font-mono">
-                    {metrics.winRatePct}%
-                    <span className="text-xs text-gray-400 ml-1.5 font-normal">({metrics.winCount}W / {metrics.lossCount}L)</span>
+                <div className="p-3.5 bg-gray-900/80 rounded-xl border border-gray-800">
+                  <span className="text-[10px] text-gray-400 font-sans uppercase font-semibold block">Win Rate %</span>
+                  <span className="text-base font-black text-emerald-400">
+                    {backtestResults.summary.winRatePct.toFixed(1)}%
+                  </span>
+                  <span className="text-[10px] text-gray-400 block font-sans">
+                    {backtestResults.summary.winCount} Wins / {backtestResults.summary.lossCount} Losses
                   </span>
                 </div>
 
-                <div className="glass-panel p-4">
-                  <span className="text-[11px] text-gray-400 font-semibold block uppercase">Profit Factor</span>
-                  <span className="text-xl font-extrabold text-blue-400 font-mono">
-                    {metrics.profitFactor}x
+                <div className="p-3.5 bg-gray-900/80 rounded-xl border border-gray-800">
+                  <span className="text-[10px] text-gray-400 font-sans uppercase font-semibold block">Profit Factor / Expectancy</span>
+                  <span className="text-base font-black text-orange-400">
+                    {backtestResults.summary.profitFactor.toFixed(2)}
+                  </span>
+                  <span className="text-[10px] text-gray-400 block font-sans">
+                    Expectancy: +₹{backtestResults.summary.expectancy.toFixed(1)}/trade
                   </span>
                 </div>
 
-                <div className="glass-panel p-4">
-                  <span className="text-[11px] text-gray-400 font-semibold block uppercase">Max Drawdown</span>
-                  <span className="text-xl font-extrabold text-red-400 font-mono">
-                    -{metrics.maxDrawdownPct}%
+                <div className="p-3.5 bg-gray-900/80 rounded-xl border border-gray-800">
+                  <span className="text-[10px] text-gray-400 font-sans uppercase font-semibold block">Regulatory Costs & Taxes</span>
+                  <span className="text-base font-black text-amber-400">
+                    ₹{backtestResults.summary.totalTransactionCosts.toFixed(2)}
+                  </span>
+                  <span className="text-[10px] text-gray-400 block font-sans">
+                    Brokerage, STT, Exchange fees
                   </span>
                 </div>
 
-                <div className="glass-panel p-4">
-                  <span className="text-[11px] text-gray-400 font-semibold block uppercase">Trading Frequency</span>
-                  <span className="text-lg font-extrabold text-emerald-400 font-mono">
-                    {metrics.avgTradesPerDay} <span className="text-xs font-normal text-gray-400">trades/day</span>
-                  </span>
-                </div>
               </div>
 
-              {/* Historical Candlestick Backtest Chart */}
-              <div className="glass-panel p-4 space-y-3">
-                <div className="flex items-center justify-between border-b border-gray-800 pb-2 text-xs">
-                  <span className="font-bold text-white flex items-center gap-2">
-                    <BarChart2 size={16} className="text-emerald-400" />
-                    Intraday Candlestick Chart ({selectedAsset}) with Entry / Exit Markers
-                  </span>
-                  <span className="text-gray-400 font-mono">{results.candlesUsed.length} Candles ({metrics.totalDays} Trading Days)</span>
-                </div>
-                <div ref={chartContainerRef} className="w-full h-[400px] rounded-lg overflow-hidden border border-gray-800" />
-              </div>
-
-              {/* Executed Trades Log Table */}
-              <div className="glass-panel p-4 space-y-3">
-                <div className="flex items-center justify-between border-b border-gray-800 pb-3">
-                  <h3 className="text-xs font-bold text-white flex items-center gap-2">
-                    <CheckCircle size={16} className="text-emerald-400" />
-                    Executed Intraday Trade Simulation Log ({results.trades.length} Trades)
+              {/* Chart Visualizer */}
+              <div className="glass-panel p-4 rounded-2xl border border-gray-800 bg-gray-900/60 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-gray-300 flex items-center gap-2">
+                    <TrendingUp size={14} className="text-orange-400" />
+                    Historical Trade Markers on {selectedAsset}
                   </h3>
                   <button
                     onClick={handleExportCSV}
-                    className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition border border-gray-700"
+                    className="py-1 px-3 bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-bold rounded-lg border border-gray-700 transition flex items-center gap-1.5"
                   >
-                    <Download size={14} />
-                    Export CSV Spreadsheet
+                    <Download size={13} />
+                    <span>Export Trades CSV</span>
                   </button>
                 </div>
 
-                <div className="max-h-80 overflow-y-auto font-mono text-xs">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-gray-800 text-[10px] text-gray-400 font-sans uppercase">
-                        <th className="py-2.5 px-3">Trade ID</th>
-                        <th className="py-2.5 px-3">Open Time</th>
-                        <th className="py-2.5 px-3">Close Time</th>
-                        <th className="py-2.5 px-3">Type</th>
-                        <th className="py-2.5 px-3">Entry → Exit (₹)</th>
-                        <th className="py-2.5 px-3">P&L (₹)</th>
-                        <th className="py-2.5 px-3">Reason</th>
+                <div ref={chartContainerRef} className="w-full rounded-xl overflow-hidden border border-gray-800" />
+              </div>
+
+              {/* Trade Log Table */}
+              <div className="glass-panel p-4 rounded-2xl border border-gray-800 bg-gray-900/60 space-y-3">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-gray-300">
+                  Simulated Trade Execution Log ({backtestResults.trades.length} Trades)
+                </h3>
+
+                <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-gray-800/80 text-gray-400 uppercase text-[10px] sticky top-0">
+                      <tr>
+                        <th className="p-2">Trade ID</th>
+                        <th className="p-2">Type</th>
+                        <th className="p-2">Entry Price</th>
+                        <th className="p-2">Exit Price</th>
+                        <th className="p-2">Net P&L (₹)</th>
+                        <th className="p-2">Costs (₹)</th>
+                        <th className="p-2">Reason</th>
                       </tr>
                     </thead>
-                    <tbody>
-                      {results.trades.map((t) => (
-                        <tr key={t.id} className="border-b border-gray-800/60 hover:bg-gray-800/40">
-                          <td className="py-2.5 px-3 text-gray-400">{t.id}</td>
-                          <td className="py-2.5 px-3 text-gray-300 font-sans text-[11px]">{t.openTime}</td>
-                          <td className="py-2.5 px-3 text-gray-300 font-sans text-[11px]">{t.closeTime}</td>
-                          <td className="py-2.5 px-3">
-                            <span className={`badge ${t.type === 'BUY' ? 'badge-green' : 'badge-red'}`}>
+                    <tbody className="divide-y divide-gray-800">
+                      {backtestResults.trades.map((t) => (
+                        <tr key={t.id} className="hover:bg-gray-800/40">
+                          <td className="p-2 font-bold text-gray-300">{t.id}</td>
+                          <td className="p-2">
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                              t.type === 'BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'
+                            }`}>
                               {t.type}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-gray-200">
-                            ₹{t.entryPrice} → ₹{t.exitPrice}
+                          <td className="p-2">₹{t.entryPrice.toFixed(2)}</td>
+                          <td className="p-2">₹{t.exitPrice.toFixed(2)}</td>
+                          <td className={`p-2 font-bold ${t.netPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                            {t.netPnl >= 0 ? '+' : ''}₹{t.netPnl.toFixed(2)} ({t.pnlPct.toFixed(2)}%)
                           </td>
-                          <td className={`py-2.5 px-3 font-bold ${t.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                            {t.pnl >= 0 ? '+' : ''}₹{t.pnl.toLocaleString('en-IN')} ({t.pnlPct}%)
-                          </td>
-                          <td className="py-2.5 px-3 text-gray-400 font-sans text-[11px]">{t.reason}</td>
+                          <td className="p-2 text-amber-400">₹{t.costs.toFixed(2)}</td>
+                          <td className="p-2 text-[10px] text-gray-400 font-sans">{t.reason}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -615,10 +514,21 @@ export default function BacktestPage({ onBackToDashboard }) {
               </div>
 
             </div>
-          )
-        )}
+          )}
 
-      </div>
+          {!backtestResults && !errorMessage && (
+            <div className="glass-panel p-12 text-center rounded-2xl border border-gray-800 bg-gray-900/40 space-y-3">
+              <Zap size={36} className="mx-auto text-gray-600 animate-pulse" />
+              <h3 className="text-sm font-bold text-gray-300">Ready to Execute Quant Backtest</h3>
+              <p className="text-xs text-gray-400 max-w-md mx-auto">
+                Configure your target stock symbol, strategy, and risk-to-reward rules on the left panel and click <strong>Execute Quant Backtest</strong>.
+              </p>
+            </div>
+          )}
+
+        </div>
+
+      </main>
     </div>
   );
 }
