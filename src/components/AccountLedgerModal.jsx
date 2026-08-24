@@ -1,18 +1,18 @@
 import React, { useState } from 'react';
-import { 
-  exportAccountJSON, 
-  exportLedgerCSV, 
-  saveAccount 
+import {
+  exportAccountJSON,
+  exportLedgerCSV,
+  saveAccount
 } from '../services/accountService';
-import { 
-  User, 
-  X, 
-  Coins, 
-  Download, 
-  Upload, 
-  FileSpreadsheet, 
-  PlusCircle, 
-  ShieldCheck, 
+import {
+  User,
+  X,
+  Coins,
+  Download,
+  Upload,
+  FileSpreadsheet,
+  PlusCircle,
+  ShieldCheck,
   History,
   Check,
   Edit2
@@ -81,7 +81,7 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
       <div className="glass-panel w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden border border-gray-700 shadow-2xl">
-        
+
         {/* Header */}
         <div className="flex items-center justify-between p-4 border-b border-gray-800 bg-gray-900/90">
           <div className="flex items-center gap-2">
@@ -98,7 +98,7 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
 
         {/* Content */}
         <div className="p-4 overflow-y-auto flex-1 space-y-4">
-          
+
           {/* Account Profile Card */}
           <div className="p-4 bg-gradient-to-r from-gray-900 via-gray-900/90 to-gray-800 rounded-xl border border-gray-800 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -135,9 +135,9 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
 
             {/* Token Balance */}
             <div className="text-right">
-              <span className="text-[11px] text-gray-400 uppercase block font-semibold">Total Virtual Tokens Balance</span>
+              <span className="text-[11px] text-gray-400 uppercase block font-semibold">Total Balance</span>
               <span className="text-2xl font-black text-emerald-400 font-mono">
-                {account.tokenBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })} <span className="text-xs text-emerald-500">TOKENS</span>
+                ₹{account.tokenBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })} <span className="text-xs text-emerald-500"></span>
               </span>
             </div>
           </div>
@@ -196,8 +196,8 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
                     <th className="py-2 px-2">Timestamp</th>
                     <th className="py-2 px-2">Type</th>
                     <th className="py-2 px-2">Description</th>
-                    <th className="py-2 px-2">Amount (Tokens)</th>
-                    <th className="py-2 px-2 text-right">Balance After</th>
+                    <th className="py-2 px-2">Amount</th>
+                    <th className="py-2 px-2 text-right">Balance</th>
                   </tr>
                 </thead>
                 <tbody>

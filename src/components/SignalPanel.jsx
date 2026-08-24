@@ -1,6 +1,6 @@
 import React from 'react';
 import { STRATEGIES } from '../services/strategyEngine';
-import { Target, Gauge, Cpu } from 'lucide-react';
+import { Target, Gauge, Cpu, Clock, ShieldAlert } from 'lucide-react';
 
 export default function SignalPanel({
   selectedStrategy,
@@ -10,6 +10,13 @@ export default function SignalPanel({
   autoBotEnabled,
 }) {
   const { signal, confidence, reason, indicators, stopLoss, takeProfit } = analysis;
+
+  const now = new Date();
+  const istHours = (now.getUTCHours() + 5 + Math.floor((now.getUTCMinutes() + 30) / 60)) % 24;
+  const istMinutes = (now.getUTCMinutes() + 30) % 60;
+  const istTimeStr = `${String(istHours).padStart(2, '0')}:${String(istMinutes).padStart(2, '0')}`;
+  const isPast1500 = istHours > 15 || (istHours === 15 && istMinutes >= 0);
+  const isBefore0915 = istHours < 9 || (istHours === 9 && istMinutes < 15);
 
   const getSignalBadge = () => {
     switch (signal) {
@@ -48,7 +55,7 @@ export default function SignalPanel({
   return (
     <div className="glass-panel p-4 flex flex-col justify-between">
       <div>
-        <div className="flex items-center justify-between pb-3 border-b border-gray-800 mb-4">
+        <div className="flex items-center justify-between pb-3 border-b border-gray-800 mb-3">
           <div className="flex items-center gap-2">
             <Cpu size={18} className="text-orange-400" />
             <h2 className="font-bold text-white text-sm tracking-wide">INDIAN ALGO ENGINE</h2>
@@ -57,6 +64,23 @@ export default function SignalPanel({
             {autoBotEnabled ? 'Bot Active' : 'Manual / Auto Ready'}
           </span>
         </div>
+
+        {/* 🛡️ Market Session & Risk Engine Entry Status Banner */}
+        {isPast1500 ? (
+          <div className="p-2.5 mb-3 bg-red-500/10 border border-red-500/30 rounded-lg flex items-center gap-2 text-xs text-red-300">
+            <ShieldAlert size={16} className="text-red-400 shrink-0" />
+            <span>
+              <strong>15:00 IST Cutoff Active ({istTimeStr} IST):</strong> New trade entries blocked by RiskEngine to protect against market close square-off.
+            </span>
+          </div>
+        ) : isBefore0915 ? (
+          <div className="p-2.5 mb-3 bg-amber-500/10 border border-amber-500/30 rounded-lg flex items-center gap-2 text-xs text-amber-300">
+            <Clock size={16} className="text-amber-400 shrink-0" />
+            <span>
+              <strong>Pre-Market Session ({istTimeStr} IST):</strong> Orders will be executed once regular market opens at 09:15 IST.
+            </span>
+          </div>
+        ) : null}
 
         {/* Strategy Selector */}
         <div className="mb-4">

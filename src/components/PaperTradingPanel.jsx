@@ -15,7 +15,7 @@ export default function PaperTradingPanel({
   onExecuteManualTrade,
   onClosePosition,
 }) {
-  const [tradeSizePct, setTradeSizePct] = useState(25);
+  const [tradeSizePct, setTradeSizePct] = useState(15);
   const [stopLossPct, setStopLossPct] = useState(1.0);
   const [takeProfitPct, setTakeProfitPct] = useState(2.0);
   const [activeTab, setActiveTab] = useState('POSITIONS');

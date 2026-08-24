@@ -1,6 +1,11 @@
 /**
- * Pure Real-Time Market Data Service (100% Real Live Exchange APIs Only)
- * Fetches real candlestick charts, live tickers, and live stock search suggestions from http://localhost:5050/api/market.
+ * Real-Time Market Data Service & Candle Aggregation Layer (Phase 12 / Phase B Hardened)
+ * Fetches real candlestick charts, live tickers, and live stock search suggestions from backend Yahoo Relay.
+ * Includes a deterministic Candle Aggregating Engine that converts live 1s ticks into real OHLCV candles
+ * with proper timeframe boundaries, cumulative volume delta tracking, duplicate tick filtering, and explicit completion states:
+ * - LIVE_TICK
+ * - CURRENT_INCOMPLETE_CANDLE
+ * - COMPLETED_OHLCV_CANDLE
  */
 
 const BACKEND_API = 'http://localhost:5050/api/market';
@@ -33,6 +38,34 @@ export const TIMEFRAMES = [
 ];
 
 /**
+ * Fetch Live Ticker Price Quote from Backend Yahoo Relay
+ */
+export async function fetchLiveTicker(symbol = 'RELIANCE') {
+  try {
+    const res = await fetch(`${BACKEND_API}/ticker?symbol=${encodeURIComponent(symbol)}`);
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.price) {
+        return {
+          success: true,
+          price: data.price,
+          changePct: data.changePct,
+          volume: data.volume || 0,
+          time: data.time || Math.floor(Date.now() / 1000),
+          isLive: true,
+          dataSource: 'YAHOO_FINANCE_NSE',
+          isDelayed: false,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('Backend API error fetching ticker:', err.message);
+  }
+
+  return { success: false, price: 1300, changePct: 0, volume: 0, time: Math.floor(Date.now() / 1000), isLive: false, dataSource: 'FALLBACK', isDelayed: true };
+}
+
+/**
  * Live Stock Search API: Queries Yahoo Finance Live Search via Backend Server
  */
 export async function searchStockLive(queryStr) {
@@ -56,65 +89,294 @@ export async function searchStockLive(queryStr) {
     console.error('Live search API error:', err.message);
   }
 
-  // Fallback local filtering if server starting
   return POPULAR_INDIAN_ASSETS.filter(
     (a) => a.symbol.includes(clean.toUpperCase()) || a.name.toUpperCase().includes(clean.toUpperCase())
   );
 }
 
+export const fetchSearchSuggestions = searchStockLive;
+
 /**
- * Fetch 100% Real Live Candles from Yahoo Finance API via Backend Relay
+ * Fetch 100% Real Historical Candles from Yahoo Finance API via Backend Relay
  */
-export async function fetchHistoricalCandles(symbol = 'RELIANCE', interval = '1m', limit = 200) {
+export async function fetchHistoricalCandles(symbol = 'RELIANCE', timeframe = '1m', count = 200) {
   try {
-    const response = await fetch(`${BACKEND_API}/chart?symbol=${symbol}&timeframe=${interval}`);
+    const response = await fetch(`${BACKEND_API}/chart?symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}`);
     if (response.ok) {
       const data = await response.json();
       if (data && data.candles && data.candles.length > 0) {
-        return { success: true, candles: data.candles.slice(-limit), isLive: true };
+        const sliced = data.candles.slice(-count);
+        return {
+          success: true,
+          candles: sliced,
+          metadata: data.metadata || {
+            source: 'YAHOO_FINANCE_NSE',
+            symbol: symbol.toUpperCase(),
+            timeframe,
+            startTime: sliced[0]?.time || null,
+            endTime: sliced[sliced.length - 1]?.time || null,
+            candleCount: sliced.length,
+            adjustmentStatus: timeframe === '1d' ? 'ADJUSTED' : 'UNADJUSTED',
+            timezone: 'Asia/Kolkata',
+            isLongTermValidationSuitable: timeframe === '1d' && sliced.length >= 500,
+          },
+          isLive: true,
+          dataSource: 'YAHOO_FINANCE_NSE_REAL',
+          isDelayed: false,
+        };
       }
     }
   } catch (err) {
-    console.error(`Live Exchange API fetch error for ${symbol}:`, err.message);
+    console.warn('Backend API chart fetch failed:', err.message);
   }
 
-  return { success: false, error: 'API connection offline', candles: [], isLive: false };
+  return {
+    success: false,
+    candles: [],
+    metadata: {
+      source: 'NONE',
+      symbol: symbol.toUpperCase(),
+      timeframe,
+      startTime: null,
+      endTime: null,
+      candleCount: 0,
+      adjustmentStatus: 'UNKNOWN',
+      timezone: 'Asia/Kolkata',
+      isLongTermValidationSuitable: false,
+    },
+    isLive: false,
+    dataSource: 'FALLBACK',
+    isDelayed: true,
+  };
 }
 
 /**
- * Subscribe to Real-Time Price Stream (Live Yahoo Finance Ticker Fetch Every 2 Seconds)
+ * Detect potential price discontinuities / unadjusted corporate action split jumps in a candle series
  */
-export function subscribeLiveKline(symbol, interval, onTick) {
-  let timer = null;
-
-  async function pollRealMarketTick() {
-    try {
-      const response = await fetch(`${BACKEND_API}/ticker?symbol=${symbol}`);
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data.price) {
-          onTick(
-            {
-              time: data.time || Math.floor(Date.now() / 1000),
-              open: data.price,
-              high: data.price,
-              low: data.price,
-              close: data.price,
-              volume: data.volume || 100,
-              isClosed: false,
-            },
-            true
-          );
-          return;
-        }
-      }
-    } catch (e) {}
+export function detectPriceDiscontinuities(candles = [], thresholdPct = 25.0) {
+  if (!candles || candles.length < 2) {
+    return { hasDiscontinuity: false, anomalies: [] };
   }
 
-  pollRealMarketTick();
-  timer = setInterval(pollRealMarketTick, 2000);
+  const anomalies = [];
+  for (let i = 1; i < candles.length; i++) {
+    const prevClose = candles[i - 1].close;
+    const currOpen = candles[i].open;
+    if (prevClose > 0 && currOpen > 0) {
+      const gapPct = Math.abs((currOpen - prevClose) / prevClose) * 100;
+      if (gapPct >= thresholdPct) {
+        anomalies.push({
+          index: i,
+          time: candles[i].time,
+          prevClose,
+          currOpen,
+          gapPct: Number(gapPct.toFixed(2)),
+          possibleCause: gapPct >= 40 ? 'SUSPECTED_STOCK_SPLIT_OR_BONUS' : 'LARGE_OVERNIGHT_GAP',
+        });
+      }
+    }
+  }
+
+  return {
+    hasDiscontinuity: anomalies.length > 0,
+    anomaliesCount: anomalies.length,
+    anomalies,
+  };
+}
+
+/**
+ * Calculate candle start timestamp boundary in seconds based on timeframe
+ * Preserves exact NSE IST market session alignment (09:15 IST session anchor for 1h candles)
+ */
+export function getCandleBoundary(timestampSec, timeframe = '1m') {
+  if (timeframe === '1m') return Math.floor(timestampSec / 60) * 60;
+  if (timeframe === '5m') return Math.floor(timestampSec / 300) * 300;
+  if (timeframe === '15m') return Math.floor(timestampSec / 900) * 900;
+  if (timeframe === '1h') {
+    // NSE 1-hour session anchor: 09:15 IST (UTC+5:30 = 19,800s; anchored at :15 min = 900s)
+    const istOffsetSec = 19800;
+    const istSec = timestampSec + istOffsetSec;
+    const boundaryIST = Math.floor((istSec - 900) / 3600) * 3600 + 900;
+    return boundaryIST - istOffsetSec;
+  }
+  if (timeframe === '1d') {
+    const istOffsetSec = 19800;
+    const istSec = timestampSec + istOffsetSec;
+    const boundaryIST = Math.floor(istSec / 86400) * 86400;
+    return boundaryIST - istOffsetSec;
+  }
+  return Math.floor(timestampSec / 60) * 60;
+}
+
+/**
+ * Deterministic Real-Time Candle Aggregator
+ * Manages active candle state, cumulative volume deltas, duplicate tick filtering, and boundary crossings
+ */
+export class CandleAggregator {
+  constructor(timeframe = '1m') {
+    this.timeframe = timeframe;
+    this.activeCandle = null;
+    this.lastTickTime = null;
+    this.lastTickPrice = null;
+    this.lastCumulativeVolume = null;
+    this.completedCandles = [];
+  }
+
+  /**
+   * Ingest a single tick and update candle state
+   * @param {Object} tick { price, time, volume }
+   * @returns {Object} { activeCandle, isCompleted, completedCandle, isDuplicate, isOutOfOrder }
+   */
+  processTick(tick) {
+    if (!tick || typeof tick.price !== 'number' || isNaN(tick.price) || tick.price <= 0) {
+      return { activeCandle: this.activeCandle, isCompleted: false, completedCandle: null, isInvalid: true };
+    }
+
+    const tickTime = tick.time || Math.floor(Date.now() / 1000);
+    const tickPrice = tick.price;
+    const candleBoundary = getCandleBoundary(tickTime, this.timeframe);
+
+    // 1. Duplicate Tick Detection (Exact same timestamp & price)
+    const isDuplicate = this.lastTickTime === tickTime && this.lastTickPrice === tickPrice;
+    if (isDuplicate) {
+      return {
+        activeCandle: this.activeCandle,
+        isCompleted: false,
+        completedCandle: null,
+        isDuplicate: true,
+      };
+    }
+
+    // 2. Out-of-Order Tick Handling (Tick timestamp is older than current active candle boundary)
+    if (this.activeCandle && candleBoundary < this.activeCandle.time) {
+      return {
+        activeCandle: this.activeCandle,
+        isCompleted: false,
+        completedCandle: null,
+        isOutOfOrder: true,
+      };
+    }
+
+    // 3. Volume Delta Calculation (Handles cumulative day volume from Yahoo quotes)
+    let tickDeltaVolume = 0;
+    if (typeof tick.volume === 'number' && tick.volume > 0) {
+      if (this.lastCumulativeVolume !== null && tick.volume >= this.lastCumulativeVolume) {
+        tickDeltaVolume = tick.volume - this.lastCumulativeVolume;
+      } else if (this.lastCumulativeVolume === null) {
+        // Initial tick baseline volume
+        tickDeltaVolume = 1;
+      }
+      this.lastCumulativeVolume = tick.volume;
+    } else {
+      tickDeltaVolume = 1;
+    }
+
+    this.lastTickTime = tickTime;
+    this.lastTickPrice = tickPrice;
+
+    let isCompleted = false;
+    let completedCandle = null;
+
+    if (!this.activeCandle) {
+      // Initialize first active candle
+      this.activeCandle = {
+        time: candleBoundary,
+        open: tickPrice,
+        high: tickPrice,
+        low: tickPrice,
+        close: tickPrice,
+        volume: tickDeltaVolume,
+        ticksCount: 1,
+        isCompleted: false,
+        dataType: 'CURRENT_INCOMPLETE_CANDLE',
+      };
+    } else if (candleBoundary > this.activeCandle.time) {
+      // Boundary crossed! Previous candle is COMPLETE
+      completedCandle = {
+        ...this.activeCandle,
+        isCompleted: true,
+        dataType: 'COMPLETED_OHLCV_CANDLE',
+      };
+      this.completedCandles.push(completedCandle);
+      isCompleted = true;
+
+      // Start new active candle for the new boundary
+      this.activeCandle = {
+        time: candleBoundary,
+        open: tickPrice,
+        high: tickPrice,
+        low: tickPrice,
+        close: tickPrice,
+        volume: tickDeltaVolume,
+        ticksCount: 1,
+        isCompleted: false,
+        dataType: 'CURRENT_INCOMPLETE_CANDLE',
+      };
+    } else {
+      // Update active candle with new tick
+      this.activeCandle.high = Math.max(this.activeCandle.high, tickPrice);
+      this.activeCandle.low = Math.min(this.activeCandle.low, tickPrice);
+      this.activeCandle.close = tickPrice;
+      this.activeCandle.volume += tickDeltaVolume;
+      this.activeCandle.ticksCount += 1;
+    }
+
+    return {
+      activeCandle: this.activeCandle,
+      isCompleted,
+      completedCandle,
+      isDuplicate: false,
+      isOutOfOrder: false,
+    };
+  }
+}
+
+/**
+ * Real-Time Candle Aggregator Subscription
+ * Accumulates 1-second ticks into true OHLCV candles with real volume tracking and boundary checks.
+ */
+export function subscribeLiveKline(symbol, timeframe, callback) {
+  let isSubscribed = true;
+  const aggregator = new CandleAggregator(timeframe);
+
+  const intervalId = setInterval(async () => {
+    if (!isSubscribed) return;
+
+    try {
+      const tick = await fetchLiveTicker(symbol);
+      if (tick.success) {
+        const nowSec = tick.time || Math.floor(Date.now() / 1000);
+        const aggRes = aggregator.processTick({
+          price: tick.price,
+          time: nowSec,
+          volume: tick.volume,
+        });
+
+        if (aggRes.isDuplicate || aggRes.isOutOfOrder || aggRes.isInvalid) {
+          return;
+        }
+
+        // Notify subscriber with live tick, active incomplete candle, and optional completed candle
+        callback(aggRes.activeCandle, tick.isLive, {
+          liveTick: {
+            price: tick.price,
+            time: nowSec,
+            isLive: tick.isLive,
+            dataSource: tick.dataSource,
+            isDelayed: tick.isDelayed,
+            dataType: 'LIVE_TICK',
+          },
+          isCompleted: aggRes.isCompleted,
+          completedCandle: aggRes.completedCandle,
+        });
+      }
+    } catch (e) {
+      console.warn('Live kline polling error:', e.message);
+    }
+  }, 1000);
 
   return () => {
-    if (timer) clearInterval(timer);
+    isSubscribed = false;
+    clearInterval(intervalId);
   };
 }

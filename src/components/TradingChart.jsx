@@ -44,10 +44,57 @@ export default function TradingChart({ candles, signals = [], selectedAsset, tim
         borderColor: 'rgba(255, 255, 255, 0.1)',
         scaleMargins: { top: 0.1, bottom: 0.25 },
       },
+      localization: {
+        locale: 'en-IN',
+        dateFormat: 'dd MMM \'yy',
+        timeFormatter: (time) => {
+          if (!time) return '';
+          const ts = typeof time === 'number'
+            ? time * 1000
+            : (typeof time === 'object' && time.year
+              ? new Date(time.year, time.month - 1, time.day).getTime()
+              : new Date(time).getTime());
+          const date = new Date(ts);
+          return date.toLocaleTimeString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: timeframe === '1m' ? '2-digit' : undefined,
+            hour12: false,
+          }) + ' IST';
+        },
+      },
       timeScale: {
         borderColor: 'rgba(255, 255, 255, 0.1)',
         timeVisible: true,
         secondsVisible: timeframe === '1m',
+        tickMarkFormatter: (time, tickMarkType) => {
+          if (!time) return '';
+          const ts = typeof time === 'number'
+            ? time * 1000
+            : (typeof time === 'object' && time.year
+              ? new Date(time.year, time.month - 1, time.day).getTime()
+              : new Date(time).getTime());
+          const date = new Date(ts);
+
+          // tickMarkType: 0 = Year, 1 = Month, 2 = DayOfMonth, 3 = Time, 4 = TimeWithSeconds
+          if (tickMarkType === 0) {
+            return date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', year: 'numeric' });
+          }
+          if (tickMarkType === 1) {
+            return date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', month: 'short' });
+          }
+          if (tickMarkType === 2) {
+            return date.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' });
+          }
+          return date.toLocaleTimeString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: (timeframe === '1m' && tickMarkType === 4) ? '2-digit' : undefined,
+            hour12: false,
+          });
+        },
       },
       handleScroll: true,
       handleScale: true,

@@ -1,17 +1,46 @@
 import mongoose from 'mongoose';
 
 const TradeHistorySchema = new mongoose.Schema({
-  tradeId: { type: String, required: true },
-  accountId: { type: String, required: true },
+  tradeId: { type: String, required: true, unique: true, index: true },
+  accountId: { type: String, default: 'ACT-492104', index: true },
+  sessionId: { type: String, default: null, index: true },
+  tradingMode: { type: String, enum: ['PAPER', 'LIVE_SIM', 'MANUAL'], default: 'PAPER', index: true },
   asset: { type: String, required: true },
-  type: { type: String, enum: ['BUY', 'SELL'], required: true },
+  symbol: { type: String, default: null },
+  type: { type: String, required: true },
+  side: { type: String, default: null },
+  signalCandleTime: { type: Date, default: null },
+  entryTime: { type: Date, default: Date.now },
+  exitTime: { type: Date, default: Date.now },
+  openTime: { type: Date, default: Date.now },
+  closeTime: { type: Date, default: Date.now },
   entryPrice: { type: Number, required: true },
   exitPrice: { type: Number, required: true },
+  quantity: { type: Number, default: null },
   amount: { type: Number, required: true },
+  grossPnl: { type: Number, default: 0 },
+  entryCost: { type: Number, default: 0 },
+  exitCost: { type: Number, default: 0 },
+  totalCharges: { type: Number, default: 0 },
+  totalCosts: { type: Number, default: 0 },
   pnl: { type: Number, required: true },
+  netPnl: { type: Number, default: 0 },
   pnlPct: { type: Number, required: true },
+  entrySlippagePct: { type: Number, default: 0 },
+  exitSlippagePct: { type: Number, default: 0 },
+  entrySlippageAmount: { type: Number, default: 0 },
+  exitSlippageAmount: { type: Number, default: 0 },
+  actualSlippagePct: { type: Number, default: 0 },
+  actualSlippageAmount: { type: Number, default: 0 },
+  slippage: { type: Number, default: 0 },
   reason: { type: String, required: true },
-  closeTime: { type: Date, default: Date.now }
+  exitReason: { type: String, default: null },
+  isAmbiguousIntrabarExit: { type: Boolean, default: false },
+  modeledExitSequence: { type: String, default: 'SINGLE_TRIGGER' },
+  strategyVersion: { type: String, default: 'SC-1.0' },
+  executionModel: { type: String, default: 'NEXT_CANDLE_OPEN' },
+  costModelVersion: { type: String, default: 'INDIAN_EQUITY_MIS_V1' },
 });
 
-export default mongoose.model('TradeHistory', TradeHistorySchema);
+export default mongoose.models.TradeHistory || mongoose.model('TradeHistory', TradeHistorySchema);
+

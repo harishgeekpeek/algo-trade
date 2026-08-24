@@ -95,8 +95,15 @@ export function calculateRSI(candles, period = 14) {
       avgLoss = (avgLoss * (period - 1) + currentLoss) / period;
     }
 
-    let rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-    let rsi = 100 - 100 / (1 + rs);
+    let rsi = 50;
+    if (avgLoss === 0 && avgGain === 0) {
+      rsi = 50;
+    } else if (avgLoss === 0) {
+      rsi = 100;
+    } else {
+      const rs = avgGain / avgLoss;
+      rsi = 100 - (100 / (1 + rs));
+    }
 
     result.push({
       time: candles[i].time,
@@ -144,8 +151,10 @@ export function calculateMACD(candles, fastPeriod = 12, slowPeriod = 26, signalP
     const macdVal = macdLine[i].close;
     let signalVal = null;
 
-    if (signalIdx < signalEMA.length && signalEMA[signalIdx]) {
-      signalVal = signalEMA[signalIdx].value;
+    if (signalIdx < signalEMA.length) {
+      if (signalEMA[signalIdx] && signalEMA[signalIdx].value !== null && signalEMA[signalIdx].value !== undefined) {
+        signalVal = signalEMA[signalIdx].value;
+      }
       signalIdx++;
     }
 
