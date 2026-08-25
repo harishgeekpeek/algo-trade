@@ -2,13 +2,17 @@
  * Performance Analyzer Module (Phase 12 Core Audit Fixed)
  * Computes quantitative performance metrics, Sharpe/Sortino ratios, expectancy,
  * drawdown series, daily P&L breakdowns, BUY-only vs SELL-only breakdowns, and Buy & Hold benchmark comparisons.
+ * Standardized on trade direction `side: 'BUY' | 'SELL'`.
  */
 
 export function analyzePerformance(trades = [], equityCurve = [], initialCapital = 100000, candles = []) {
   const totalTrades = trades.length;
-  const finalCapital = equityCurve.length > 0 ? equityCurve[equityCurve.length - 1].equity : initialCapital;
-  const netPnl = finalCapital - initialCapital;
-  const returnPct = (netPnl / initialCapital) * 100;
+  const sumTradeNetPnl = Number(trades.reduce((acc, t) => acc + (Number(t.netPnl) || 0), 0).toFixed(2));
+  const finalCapital = trades.length > 0
+    ? Number((initialCapital + sumTradeNetPnl).toFixed(2))
+    : (equityCurve.length > 0 ? Number(equityCurve[equityCurve.length - 1].equity.toFixed(2)) : initialCapital);
+  const netPnl = Number((finalCapital - initialCapital).toFixed(2));
+  const returnPct = Number(((netPnl / initialCapital) * 100).toFixed(4));
 
   const winningTrades = trades.filter((t) => t.netPnl > 0);
   const losingTrades = trades.filter((t) => t.netPnl <= 0);
@@ -50,9 +54,10 @@ export function analyzePerformance(trades = [], equityCurve = [], initialCapital
     }
   });
 
-  // Holding duration calculation
+  // Holding duration & Slippage calculation
   const totalHoldingSec = trades.reduce((acc, t) => acc + (t.holdingDurationSec || 0), 0);
   const avgHoldingSec = totalTrades > 0 ? totalHoldingSec / totalTrades : 0;
+  const totalSlippageAmount = Number(trades.reduce((acc, t) => acc + (t.actualSlippageAmount ?? t.slippage ?? 0), 0).toFixed(2));
 
   // Drawdown & Equity Series
   let peak = initialCapital;
@@ -61,10 +66,20 @@ export function analyzePerformance(trades = [], equityCurve = [], initialCapital
 
   const drawdownCurve = equityCurve.map((pt) => {
     if (pt.equity > peak) peak = pt.equity;
-    const dd = ((peak - pt.equity) / peak) * 100;
+    const dd = peak > 0 ? ((peak - pt.equity) / peak) * 100 : 0;
     totalDrawdownSum += dd;
     if (dd > maxDrawdownPct) maxDrawdownPct = dd;
     return { time: pt.time, drawdown: Number(dd.toFixed(2)) };
+  });
+
+  // Cross-verify with closed trade balance progression so no intra-session drawdown is missed
+  let runningBal = initialCapital;
+  let tradePeak = initialCapital;
+  trades.forEach((t) => {
+    runningBal += (Number(t.netPnl) || 0);
+    if (runningBal > tradePeak) tradePeak = runningBal;
+    const tradeDd = tradePeak > 0 ? ((tradePeak - runningBal) / tradePeak) * 100 : 0;
+    if (tradeDd > maxDrawdownPct) maxDrawdownPct = tradeDd;
   });
 
   const avgDrawdownPct = equityCurve.length > 0 ? totalDrawdownSum / equityCurve.length : 0;
@@ -100,9 +115,9 @@ export function analyzePerformance(trades = [], equityCurve = [], initialCapital
   const sharpeRatio = stdDev > 0 ? Number(((meanReturn / stdDev) * annualFactor).toFixed(2)) : 0;
   const sortinoRatio = downsideStdDev > 0 ? Number(((meanReturn / downsideStdDev) * annualFactor).toFixed(2)) : 0;
 
-  // BUY-only vs SELL-only breakdowns
-  const buyTrades = trades.filter((t) => t.type === 'BUY');
-  const sellTrades = trades.filter((t) => t.type === 'SELL');
+  // BUY-only vs SELL-only breakdowns (Standardized on canonical `side`)
+  const buyTrades = trades.filter((t) => (t.side || t.type) === 'BUY');
+  const sellTrades = trades.filter((t) => (t.side || t.type) === 'SELL');
 
   const calcSideSummary = (sideTrades) => {
     const count = sideTrades.length;
@@ -161,6 +176,7 @@ export function analyzePerformance(trades = [], equityCurve = [], initialCapital
       maxConsecutiveWins,
       maxConsecutiveLosses,
       avgHoldingSec: Math.round(avgHoldingSec),
+      totalSlippageAmount,
       sharpeRatio,
       sortinoRatio,
       benchmarkReturnPct: Number(benchmarkReturnPct.toFixed(2)),

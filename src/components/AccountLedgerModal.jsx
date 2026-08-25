@@ -4,6 +4,7 @@ import {
   exportLedgerCSV,
   saveAccount
 } from '../services/accountService';
+import { useAuth } from '../context/AuthContext';
 import {
   User,
   X,
@@ -15,10 +16,13 @@ import {
   ShieldCheck,
   History,
   Check,
-  Edit2
+  Edit2,
+  LogOut,
+  Mail,
 } from 'lucide-react';
 
 export default function AccountLedgerModal({ isOpen, onClose, account, setAccount }) {
+  const { user, logout } = useAuth();
   const [isEditingName, setIsEditingName] = useState(false);
   const [nameInput, setNameInput] = useState(account?.username || 'Trader Harish');
   const [topUpSuccess, setTopUpSuccess] = useState(false);
@@ -129,7 +133,9 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
                   )}
                   <span className="badge badge-blue">{account.accountId}</span>
                 </div>
-                <p className="text-xs text-gray-400 mt-0.5">Member Since: {account.createdAt} • Demo Token Wallet</p>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  {user?.email ? `${user.email} • ` : ''}Member Since: {account.createdAt} • Paper Wallet
+                </p>
               </div>
             </div>
 
@@ -143,13 +149,13 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
           </div>
 
           {/* Quick Actions Bar */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             <button
               onClick={() => handleTopUpTokens(50000)}
               className="p-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
             >
               <PlusCircle size={15} />
-              <span>+50,000 Tokens</span>
+              <span>+50k Tokens</span>
             </button>
 
             <button
@@ -170,9 +176,21 @@ export default function AccountLedgerModal({ isOpen, onClose, account, setAccoun
 
             <label className="p-2 bg-orange-500/10 hover:bg-orange-500/20 text-orange-400 border border-orange-500/30 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition">
               <Upload size={15} />
-              <span>Restore Backup</span>
+              <span>Restore</span>
               <input type="file" accept=".json" onChange={handleImportJSON} className="hidden" />
             </label>
+
+            <button
+              onClick={async () => {
+                await logout();
+                onClose();
+              }}
+              className="p-2 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition"
+              title="End active session"
+            >
+              <LogOut size={15} />
+              <span>Log Out</span>
+            </button>
           </div>
 
           {topUpSuccess && (

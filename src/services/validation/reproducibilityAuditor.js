@@ -25,7 +25,7 @@ export function auditBacktestReproducibility(candles = [], config = {}) {
       strategyId,
       strategyVersion: 'SC-1.0',
       initialCapital,
-      isIntradayMode: false,
+      isIntradayMode: true,
     });
 
     if (!res.success) {

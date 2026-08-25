@@ -35,7 +35,8 @@ export function generateParameterHeatmap(candles = [], config = {}) {
         initialCapital,
         [paramXName]: xVal,
         [paramYName]: yVal,
-        isIntradayMode: false,
+        isIntradayMode: true,
+        allowResearchOverrides: true,
       };
 
       const res = runEventBacktest(candles, runConfig);

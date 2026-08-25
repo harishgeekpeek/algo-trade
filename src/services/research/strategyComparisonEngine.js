@@ -17,7 +17,7 @@ export const QUANT_STRATEGIES = [
 ];
 
 export function runMultiStrategyComparison(candles = [], config = {}) {
-  const { symbol = 'RELIANCE', initialCapital = 100000, costPreset = 'INDIAN_EQUITY_MIS' } = config;
+  const { symbol = 'RELIANCE', initialCapital = 100000, costPreset = 'INDIAN_EQUITY_MIS_V1' } = config;
 
   if (!candles || candles.length < 50) {
     return { success: false, error: 'Insufficient candle data for multi-strategy comparison.' };
@@ -30,8 +30,9 @@ export function runMultiStrategyComparison(candles = [], config = {}) {
       symbol,
       strategyId: strat.id,
       initialCapital,
-      costPreset,
-      isIntradayMode: false,
+      costPreset: 'INDIAN_EQUITY_MIS_V1',
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (runRes.success) {

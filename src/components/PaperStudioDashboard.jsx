@@ -334,7 +334,11 @@ export default function PaperStudioDashboard({ onClose }) {
 
                   <div className="p-4 bg-[#121a2b] border border-slate-800 rounded-xl">
                     <span className="text-xs text-slate-400">Signal Match Rate</span>
-                    <p className="text-xl font-bold text-indigo-400 mt-1">{scorecard.signalMatchPct}%</p>
+                    <p className="text-xl font-bold text-indigo-400 mt-1">
+                      {scorecard.signalMatchPct !== null && scorecard.signalMatchPct !== undefined
+                        ? `${scorecard.signalMatchPct}%`
+                        : 'INSUFFICIENT DATA'}
+                    </p>
                   </div>
                 </div>
               </div>

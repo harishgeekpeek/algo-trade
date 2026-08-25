@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Eye,
   Award,
+  LogIn,
 } from 'lucide-react';
 import { fetchSearchSuggestions } from '../services/marketData';
 
@@ -36,6 +37,7 @@ export default function Navbar({
   onOpenPaperCenter,
   onOpenGuide,
   onOpenAccountModal,
+  onOpenAuthModal,
   onResetWallet,
   autoBotEnabled,
   setAutoBotEnabled,
@@ -182,7 +184,7 @@ export default function Navbar({
         {/* Account Balance & Bot Controls (Right) */}
         <div className="flex items-center gap-2 shrink-0">
 
-          {/* Account Profile Pill */}
+          {/* Account Profile & Auth Switch */}
           <button
             onClick={onOpenAccountModal}
             className="px-3 py-1 bg-slate-900/90 hover:bg-slate-800 border border-slate-700/80 hover:border-orange-500 rounded-lg text-xs transition flex items-center gap-2 text-white shadow-sm"
@@ -195,6 +197,18 @@ export default function Navbar({
               </span>
             </div>
           </button>
+
+          {/* User Sign In / Register Trigger */}
+          {onOpenAuthModal && (
+            <button
+              onClick={onOpenAuthModal}
+              className="px-2.5 py-1 bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500/30 hover:border-orange-500 rounded-lg text-xs font-semibold text-orange-400 transition flex items-center gap-1.5 shadow-sm"
+              title="Sign In / Register / Switch User Account"
+            >
+              <LogIn size={13} />
+              <span className="hidden sm:inline">Auth</span>
+            </button>
+          )}
 
           {/* Bot Auto-Trade Toggle */}
           <button

@@ -166,12 +166,13 @@ export async function runPhaseDValidationTests() {
   // ==========================================
   console.log('\n--- Section D7: Data Integrity & Discontinuities ---');
 
+  const baseDTs = 1735704000; // 09:30 IST Wednesday
   const invalidCandles = [
-    { time: 1000, open: 100, high: 90, low: 110, close: 100, volume: 10 }, // High < Low (Corrupt)
-    { time: 1060, open: 100, high: 105, low: 95, close: 102, volume: 10 },
+    { time: baseDTs, open: 100, high: 90, low: 110, close: 100, volume: 10 }, // High < Low (Corrupt)
+    { time: baseDTs + 60, open: 100, high: 105, low: 95, close: 102, volume: 10 },
   ];
 
-  const valNorm = validateAndNormalizeCandles(invalidCandles);
+  const valNorm = validateAndNormalizeCandles(invalidCandles, { timeframe: '1m' });
   assert(valNorm.stats.invalidCandlesCount === 1, 'D7.1: Detects invalid OHLC geometry (High < Low)');
   assert(valNorm.candles.length === 1, 'D7.2: Removes invalid OHLC candle from clean dataset');
 

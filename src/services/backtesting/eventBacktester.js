@@ -1,7 +1,8 @@
 /**
- * Event-Driven Backtester Engine (Master Orchestrator)
+ * Event-Driven Backtester Engine (Master Orchestrator - Phase 12 Core Audit Fixed)
  * Event-driven historical simulation engine executing step-by-step candle processing,
- * look-ahead bias prevention, audit traceability, and performance analytics.
+ * canonical timeframe resolution, look-ahead bias prevention, audit traceability,
+ * standardized `side: 'BUY' | 'SELL'`, and granular empirical slippage tracking.
  */
 
 import { validateAndNormalizeCandles } from './dataValidator.js';
@@ -12,6 +13,14 @@ import { ExecutionSimulator } from './executionSimulator.js';
 import { PositionManager } from './positionManager.js';
 import { analyzePerformance } from './performanceAnalyzer.js';
 import { evaluateStrategy } from '../strategyEngine.js';
+import {
+  getTimeframeSeconds,
+  getISTDateString,
+  isValidDateString,
+  getISTStartOfDayTimestamp,
+  getISTEndOfDayTimestamp,
+  countTradingDaysObserved,
+} from './tradingCalendar.js';
 
 export function runEventBacktest(rawCandles = [], config = {}) {
   const {
@@ -19,7 +28,6 @@ export function runEventBacktest(rawCandles = [], config = {}) {
     strategyId = 'MULTI_CONFLUENCE',
     strategyParams = {},
     timeframe = '1m',
-    expectedIntervalMinutes = 1,
     initialCapital = 100000,
     sizingModel = 'FIXED_CAPITAL_ALLOCATION',
     allocationPct = 10,
@@ -40,8 +48,43 @@ export function runEventBacktest(rawCandles = [], config = {}) {
     maxDailyLossAmount = 5000,
   } = config;
 
+  const isMultiConfluence = (strategyId === 'MULTI_CONFLUENCE' || strategyId === 'SC-1.0') && !config.allowResearchOverrides;
+  if (isMultiConfluence) {
+    if (config.executionModel && config.executionModel !== 'NEXT_CANDLE_OPEN') {
+      return { success: false, error: "SC-1.0 configuration is immutable: executionModel must be 'NEXT_CANDLE_OPEN'." };
+    }
+    if (config.collisionMode && config.collisionMode !== 'CONSERVATIVE') {
+      return { success: false, error: "SC-1.0 configuration is immutable: collisionMode must be 'CONSERVATIVE'." };
+    }
+    if (config.costPreset && config.costPreset !== 'INDIAN_EQUITY_MIS_V1') {
+      return { success: false, error: "SC-1.0 configuration is immutable: costPreset must be 'INDIAN_EQUITY_MIS_V1'." };
+    }
+    if (config.slippagePct !== undefined && Number(config.slippagePct) !== 0.05) {
+      return { success: false, error: 'SC-1.0 configuration is immutable: slippagePct must be 0.05.' };
+    }
+    if (config.stopLossPct !== undefined && Number(config.stopLossPct) !== 0.8) {
+      return { success: false, error: 'SC-1.0 configuration is immutable: stopLossPct must be 0.8.' };
+    }
+    if (config.takeProfitPct !== undefined && Number(config.takeProfitPct) !== 2.0) {
+      return { success: false, error: 'SC-1.0 configuration is immutable: takeProfitPct must be 2.0.' };
+    }
+    if (config.lastEntryTimeStr && config.lastEntryTimeStr !== '15:00') {
+      return { success: false, error: "SC-1.0 configuration is immutable: lastEntryTimeStr must be '15:00'." };
+    }
+    if (config.squareOffTimeStr && config.squareOffTimeStr !== '15:15') {
+      return { success: false, error: "SC-1.0 configuration is immutable: squareOffTimeStr must be '15:15'." };
+    }
+    if (config.isIntradayMode !== undefined && config.isIntradayMode !== true) {
+      return { success: false, error: 'SC-1.0 configuration is immutable: isIntradayMode must be true.' };
+    }
+  }
+
+  // Canonical Timeframe in seconds & minutes
+  const tfSec = getTimeframeSeconds(timeframe);
+  const expectedIntervalMinutes = tfSec / 60;
+
   // STEP 1: VALIDATE & NORMALIZE HISTORICAL CANDLES
-  const validation = validateAndNormalizeCandles(rawCandles, { expectedIntervalMinutes });
+  const validation = validateAndNormalizeCandles(rawCandles, { timeframe, expectedIntervalMinutes });
   if (!validation.isValid) {
     return {
       success: false,
@@ -51,6 +94,54 @@ export function runEventBacktest(rawCandles = [], config = {}) {
   }
 
   const candles = validation.candles;
+
+  // STEP 1.5: DATE RANGE FILTERING & WARM-UP RESOLUTION
+  let eligibleCandles = candles;
+  let firstTradableIndex = 0;
+  let warmupCandlesUsed = 0;
+  let warmupStart = null;
+  let warmupStartTime = null;
+
+  if (config.fromDate || config.toDate) {
+    if (!config.fromDate || !config.toDate) {
+      return { success: false, error: 'Both fromDate and toDate are required when date filtering is used.' };
+    }
+    if (!isValidDateString(config.fromDate)) {
+      return { success: false, error: `Invalid fromDate: "${config.fromDate}". Expected format YYYY-MM-DD.` };
+    }
+    if (!isValidDateString(config.toDate)) {
+      return { success: false, error: `Invalid toDate: "${config.toDate}". Expected format YYYY-MM-DD.` };
+    }
+    if (config.fromDate > config.toDate) {
+      return { success: false, error: `fromDate (${config.fromDate}) cannot be after toDate (${config.toDate}).` };
+    }
+
+    const fromDateStartTs = getISTStartOfDayTimestamp(config.fromDate);
+    const toDateEndTs = getISTEndOfDayTimestamp(config.toDate);
+
+    // Exclude candles after toDate
+    eligibleCandles = candles.filter((c) => c.time <= toDateEndTs);
+
+    // Find first tradable candle index (first candle on or after fromDate 00:00:00 IST)
+    firstTradableIndex = eligibleCandles.findIndex((c) => c.time >= fromDateStartTs);
+
+    if (firstTradableIndex === -1) {
+      return {
+        success: false,
+        error: `No valid trading candles found within requested date range (${config.fromDate} to ${config.toDate}).`,
+        dataStats: validation.stats,
+      };
+    }
+
+    const warmupCandles = eligibleCandles.slice(0, firstTradableIndex);
+    warmupCandlesUsed = warmupCandles.length;
+    if (warmupCandlesUsed > 0) {
+      warmupStart = warmupCandles[0].timeStr || new Date(warmupCandles[0].time * 1000).toISOString();
+      warmupStartTime = warmupCandles[0].time;
+    }
+  }
+
+  const tradableCandles = eligibleCandles.slice(firstTradableIndex);
 
   // STEP 2: INITIALIZE MODULE ENGINES
   const riskEngine = new RiskEngine({
@@ -76,17 +167,18 @@ export function runEventBacktest(rawCandles = [], config = {}) {
   let pendingOrder = null;
   const lastExitTimestamps = new Map();
 
+  const startLoopIndex = Math.max(25, firstTradableIndex);
+
   // STEP 3: EVENT-DRIVEN CANDLE-BY-CANDLE LOOP
-  for (let i = 25; i < candles.length; i++) {
-    const currentCandle = candles[i];
+  for (let i = startLoopIndex; i < eligibleCandles.length; i++) {
+    const currentCandle = eligibleCandles[i];
     const candleTimeStr = currentCandle.timeStr || new Date(currentCandle.time * 1000).toISOString();
-    const dateKey = candleTimeStr.split('T')[0];
+    const dateKey = getISTDateString(currentCandle.time) || candleTimeStr.split('T')[0];
 
     riskEngine.checkNewDay(dateKey);
 
     // EVENT STEP A: FILL PENDING ORDER FROM PREVIOUS CANDLE (NEXT_CANDLE_OPEN Execution Model)
     if (pendingOrder && executionModel === 'NEXT_CANDLE_OPEN') {
-      const tfSec = timeframe === '15m' ? 900 : (timeframe === '1h' ? 3600 : 300);
       const expectedFillTimestamp = Number.isFinite(pendingOrder.expectedFillTimestamp)
         ? pendingOrder.expectedFillTimestamp
         : (Number.isFinite(pendingOrder.signalTimestamp) ? pendingOrder.signalTimestamp + tfSec : null);
@@ -110,7 +202,10 @@ export function runEventBacktest(rawCandles = [], config = {}) {
       const riskCheck = riskEngine.canOpenNewPosition(posManager.activePositions.length, currentCandle.time);
 
       if (hasRequiredMetadata && isExactNextCandle && isSameDate && !isExpired && riskCheck.allowed) {
-        const entryFillPrice = executionSim.calculateEntryFillPrice(currentCandle.open, pendingOrder.side);
+        const rawEntryPrice = currentCandle.open;
+        const entryFillPrice = executionSim.calculateEntryFillPrice(rawEntryPrice, pendingOrder.side);
+        const entrySlippagePct = rawEntryPrice > 0 ? (Math.abs(entryFillPrice - rawEntryPrice) / rawEntryPrice) * 100 : 0;
+
         const positionSize = calculatePositionSize({
           sizingModel,
           capital,
@@ -123,6 +218,7 @@ export function runEventBacktest(rawCandles = [], config = {}) {
 
         if (positionSize.quantity > 0) {
           const turnover = entryFillPrice * positionSize.quantity;
+          const entrySlippageAmount = Math.abs(entryFillPrice - rawEntryPrice) * positionSize.quantity;
           const costRes = calculateTransactionCosts(turnover, pendingOrder.side === 'SELL', {
             preset: costPreset,
             ...customCostConfig,
@@ -132,22 +228,33 @@ export function runEventBacktest(rawCandles = [], config = {}) {
             id: `ORD-${i}-${Date.now().toString().slice(-4)}`,
             asset: symbol,
             strategy: strategyId,
+            side: pendingOrder.side,
             type: pendingOrder.side,
+            rawEntryPrice,
             entryPrice: entryFillPrice,
+            entryFillPrice,
+            entrySlippagePct: Number(entrySlippagePct.toFixed(4)),
+            entrySlippageAmount: Number(entrySlippageAmount.toFixed(2)),
             quantity: positionSize.quantity,
             sl: pendingOrder.stopLoss,
             tp: pendingOrder.takeProfit,
             entryTime: candleTimeStr,
             entryTimestamp: currentCandle.time,
+            signalTimestamp: pendingOrder.signalTimestamp,
             entryCost: costRes.totalCost,
             auditTrail: {
+              signalTimestamp: pendingOrder.signalTimestamp,
               signalCandleTime: pendingOrder.signalCandleTime,
               signalScore: pendingOrder.signalScore,
               signalReason: pendingOrder.signalReason,
+              rawEntryPrice,
               entryFillPrice,
-              entrySlippagePct: slippagePct,
+              entrySlippagePct: Number(entrySlippagePct.toFixed(4)),
+              entrySlippageAmount: Number(entrySlippageAmount.toFixed(2)),
             },
           });
+
+          riskEngine.recordNewEntry();
         }
       }
 
@@ -162,25 +269,43 @@ export function runEventBacktest(rawCandles = [], config = {}) {
 
       // Check Intraday Square-Off Time if not already exited by SL/TP
       if (!exitResult.triggered && riskEngine.isSquareOffTime(currentCandle.time)) {
-        const exitFillPrice = executionSim.calculateExitFillPrice(currentCandle.close, pos.type);
+        const rawExitPrice = currentCandle.close;
+        const exitFillPrice = executionSim.calculateExitFillPrice(rawExitPrice, pos.side || pos.type);
+        const exitSlippagePct = rawExitPrice > 0 ? (Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice) * 100 : 0;
+        const exitSlippageAmount = Math.abs(exitFillPrice - rawExitPrice) * pos.quantity;
+
         exitResult = {
           triggered: true,
           reason: `Intraday ${squareOffTimeStr} IST Auto Square-Off ⏰`,
+          rawExitPrice,
           exitPrice: exitFillPrice,
+          exitFillPrice,
+          exitSlippagePct,
+          exitSlippageAmount,
           isGapThrough: false,
         };
       }
 
       if (exitResult.triggered) {
-        const exitTurnover = exitResult.exitPrice * pos.quantity;
-        const exitCostRes = calculateTransactionCosts(exitTurnover, pos.type === 'BUY', {
+        const rawExitPrice = exitResult.rawExitPrice ?? exitResult.exitPrice;
+        const exitFillPrice = exitResult.exitPrice;
+        const exitSlippagePct = exitResult.exitSlippagePct ?? (rawExitPrice > 0 ? (Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice) * 100 : 0);
+        const exitSlippageAmount = exitResult.exitSlippageAmount ?? (Math.abs(exitFillPrice - rawExitPrice) * pos.quantity);
+
+        const entrySlippagePct = pos.entrySlippagePct || 0;
+        const entrySlippageAmount = pos.entrySlippageAmount || 0;
+        const actualSlippagePct = Number((entrySlippagePct + exitSlippagePct).toFixed(4));
+        const actualSlippageAmount = Number((entrySlippageAmount + exitSlippageAmount).toFixed(2));
+
+        const exitTurnover = exitFillPrice * pos.quantity;
+        const exitCostRes = calculateTransactionCosts(exitTurnover, (pos.side || pos.type) === 'BUY', {
           preset: costPreset,
           ...customCostConfig,
         });
 
-        const grossPnl = pos.type === 'BUY'
-          ? (exitResult.exitPrice - pos.entryPrice) * pos.quantity
-          : (pos.entryPrice - exitResult.exitPrice) * pos.quantity;
+        const grossPnl = (pos.side || pos.type) === 'BUY'
+          ? (exitFillPrice - pos.entryPrice) * pos.quantity
+          : (pos.entryPrice - exitFillPrice) * pos.quantity;
 
         const netPnl = grossPnl - pos.entryCost - exitCostRes.totalCost;
         capital += netPnl;
@@ -191,10 +316,18 @@ export function runEventBacktest(rawCandles = [], config = {}) {
         posManager.closePosition(pos.id, {
           exitTime: candleTimeStr,
           exitTimestamp: currentCandle.time,
-          exitPrice: exitResult.exitPrice,
+          rawExitPrice,
+          exitPrice: exitFillPrice,
+          exitFillPrice,
           exitReason: exitResult.reason,
           exitCost: exitCostRes.totalCost,
-          slippageAmount: Math.abs(exitResult.exitPrice - (pos.type === 'BUY' ? pos.tp : pos.sl)),
+          entrySlippagePct,
+          exitSlippagePct: Number(exitSlippagePct.toFixed(4)),
+          entrySlippageAmount,
+          exitSlippageAmount: Number(exitSlippageAmount.toFixed(2)),
+          actualSlippagePct,
+          actualSlippageAmount,
+          slippageAmount: actualSlippageAmount,
           isGapThrough: exitResult.isGapThrough,
           isAmbiguousIntrabarExit: exitResult.isAmbiguousIntrabarExit || false,
           intrabarResolution: exitResult.intrabarResolution || 'EXACT_SINGLE_TRIGGER',
@@ -208,7 +341,7 @@ export function runEventBacktest(rawCandles = [], config = {}) {
 
     // EVENT STEP C: STRATEGY SIGNAL GENERATION AT CANDLE CLOSE
     const windowStart = Math.max(0, i - 299);
-    const candlesHistoricalSlice = candles.slice(windowStart, i + 1);
+    const candlesHistoricalSlice = eligibleCandles.slice(windowStart, i + 1);
 
     const evalResult = evaluateStrategy(candlesHistoricalSlice, strategyId, {
       stopLossPct,
@@ -241,7 +374,10 @@ export function runEventBacktest(rawCandles = [], config = {}) {
 
         if (executionModel === 'SAME_CANDLE_CLOSE') {
           // Fill immediately at Same Candle Close
-          const entryFillPrice = executionSim.calculateEntryFillPrice(currentCandle.close, evalResult.signal);
+          const rawEntryPrice = currentCandle.close;
+          const entryFillPrice = executionSim.calculateEntryFillPrice(rawEntryPrice, evalResult.signal);
+          const entrySlippagePct = rawEntryPrice > 0 ? (Math.abs(entryFillPrice - rawEntryPrice) / rawEntryPrice) * 100 : 0;
+
           const positionSize = calculatePositionSize({
             sizingModel,
             capital,
@@ -254,6 +390,7 @@ export function runEventBacktest(rawCandles = [], config = {}) {
 
           if (positionSize.quantity > 0) {
             const turnover = entryFillPrice * positionSize.quantity;
+            const entrySlippageAmount = Math.abs(entryFillPrice - rawEntryPrice) * positionSize.quantity;
             const costRes = calculateTransactionCosts(turnover, evalResult.signal === 'SELL', {
               preset: costPreset,
               ...customCostConfig,
@@ -263,26 +400,36 @@ export function runEventBacktest(rawCandles = [], config = {}) {
               id: `ORD-${i}-${Date.now().toString().slice(-4)}`,
               asset: symbol,
               strategy: strategyId,
+              side: evalResult.signal,
               type: evalResult.signal,
+              rawEntryPrice,
               entryPrice: entryFillPrice,
+              entryFillPrice,
+              entrySlippagePct: Number(entrySlippagePct.toFixed(4)),
+              entrySlippageAmount: Number(entrySlippageAmount.toFixed(2)),
               quantity: positionSize.quantity,
               sl: stopLossPrice,
               tp: takeProfitPrice,
               entryTime: candleTimeStr,
               entryTimestamp: currentCandle.time,
+              signalTimestamp: currentCandle.time,
               entryCost: costRes.totalCost,
               auditTrail: {
+                signalTimestamp: currentCandle.time,
                 signalCandleTime: candleTimeStr,
                 signalScore: score,
                 signalReason: evalResult.reason,
+                rawEntryPrice,
                 entryFillPrice,
-                entrySlippagePct: slippagePct,
+                entrySlippagePct: Number(entrySlippagePct.toFixed(4)),
+                entrySlippageAmount: Number(entrySlippageAmount.toFixed(2)),
               },
             });
+
+            riskEngine.recordNewEntry();
           }
         } else {
           // Schedule pending order to fill at Next Candle Open (Default)
-          const tfSec = timeframe === '15m' ? 900 : (timeframe === '1h' ? 3600 : 300);
           const nextFillTs = currentCandle.time + tfSec;
           pendingOrder = {
             side: evalResult.signal,
@@ -308,20 +455,29 @@ export function runEventBacktest(rawCandles = [], config = {}) {
   }
 
   // STEP 3.5: FORCE SQUARE-OFF ANY OPEN POSITIONS ON FINAL CANDLE (END_OF_DATA Exit Policy)
-  if (posManager.activePositions.length > 0 && candles.length > 0) {
-    const finalCandle = candles[candles.length - 1];
+  if (posManager.activePositions.length > 0 && eligibleCandles.length > 0) {
+    const finalCandle = eligibleCandles[eligibleCandles.length - 1];
     const finalCandleTimeStr = finalCandle.timeStr || new Date(finalCandle.time * 1000).toISOString();
     const openPositionsToClose = [...posManager.activePositions];
 
     openPositionsToClose.forEach((pos) => {
-      const exitFillPrice = executionSim.calculateExitFillPrice(finalCandle.close, pos.type);
+      const rawExitPrice = finalCandle.close;
+      const exitFillPrice = executionSim.calculateExitFillPrice(rawExitPrice, pos.side || pos.type);
+      const exitSlippagePct = rawExitPrice > 0 ? (Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice) * 100 : 0;
+      const exitSlippageAmount = Math.abs(exitFillPrice - rawExitPrice) * pos.quantity;
+
+      const entrySlippagePct = pos.entrySlippagePct || 0;
+      const entrySlippageAmount = pos.entrySlippageAmount || 0;
+      const actualSlippagePct = Number((entrySlippagePct + exitSlippagePct).toFixed(4));
+      const actualSlippageAmount = Number((entrySlippageAmount + exitSlippageAmount).toFixed(2));
+
       const exitTurnover = exitFillPrice * pos.quantity;
-      const exitCostRes = calculateTransactionCosts(exitTurnover, pos.type === 'BUY', {
+      const exitCostRes = calculateTransactionCosts(exitTurnover, (pos.side || pos.type) === 'BUY', {
         preset: costPreset,
         ...customCostConfig,
       });
 
-      const grossPnl = pos.type === 'BUY'
+      const grossPnl = (pos.side || pos.type) === 'BUY'
         ? (exitFillPrice - pos.entryPrice) * pos.quantity
         : (pos.entryPrice - exitFillPrice) * pos.quantity;
 
@@ -333,25 +489,86 @@ export function runEventBacktest(rawCandles = [], config = {}) {
       posManager.closePosition(pos.id, {
         exitTime: finalCandleTimeStr,
         exitTimestamp: finalCandle.time,
+        rawExitPrice,
         exitPrice: exitFillPrice,
+        exitFillPrice,
         exitReason: 'END_OF_DATA',
         exitCost: exitCostRes.totalCost,
-        slippageAmount: 0,
+        entrySlippagePct,
+        exitSlippagePct: Number(exitSlippagePct.toFixed(4)),
+        entrySlippageAmount,
+        exitSlippageAmount: Number(exitSlippageAmount.toFixed(2)),
+        actualSlippagePct,
+        actualSlippageAmount,
+        slippageAmount: actualSlippageAmount,
         isGapThrough: false,
+        isIncompleteSession: true,
+        assumptionNote: 'Session terminated prior to standard intraday 15:15 IST square-off time; forced liquidation at final available candle (END_OF_DATA).',
         balanceAfter: Number(capital.toFixed(2)),
       });
     });
+
+    if (equityCurve.length > 0) {
+      equityCurve[equityCurve.length - 1].equity = Number(capital.toFixed(2));
+    }
+  }
+
+  const hasIncompleteSessionTrades = posManager.completedTrades.some((t) => t.exitReason === 'END_OF_DATA' || t.isIncompleteSession);
+  const sessionIntegrity = {
+    hasIncompleteSession: hasIncompleteSessionTrades,
+    isCompleteSession: !hasIncompleteSessionTrades,
+    incompleteTradesCount: posManager.completedTrades.filter((t) => t.exitReason === 'END_OF_DATA' || t.isIncompleteSession).length,
+    warning: hasIncompleteSessionTrades
+      ? 'Results include an incomplete final trading session (END_OF_DATA) and may not be comparable to a full intraday session.'
+      : null,
+  };
+
+  if (config.strictSessionCompleteness && hasIncompleteSessionTrades) {
+    return {
+      success: false,
+      error: 'Strict validation rejected: Backtest includes an incomplete final trading session terminated at END_OF_DATA prior to standard 15:15 IST square-off.',
+      code: 'INCOMPLETE_FINAL_SESSION',
+      sessionIntegrity,
+    };
   }
 
   // STEP 4: ANALYZE PERFORMANCE METRICS & BENCHMARK
-  const analytics = analyzePerformance(posManager.completedTrades, equityCurve, initialCapital, candles);
+  const analytics = analyzePerformance(posManager.completedTrades, equityCurve, initialCapital, tradableCandles);
+
+  const firstTradableCandle = tradableCandles[0];
+  const lastTradableCandle = tradableCandles[tradableCandles.length - 1];
+
+  const requestedRange = {
+    fromDate: config.fromDate || (firstTradableCandle ? getISTDateString(firstTradableCandle.time) : null),
+    toDate: config.toDate || (lastTradableCandle ? getISTDateString(lastTradableCandle.time) : null),
+    timezone: 'Asia/Kolkata',
+  };
+
+  const actualDataRange = {
+    firstCandle: firstTradableCandle ? (firstTradableCandle.timeStr || new Date(firstTradableCandle.time * 1000).toISOString()) : null,
+    lastCandle: lastTradableCandle ? (lastTradableCandle.timeStr || new Date(lastTradableCandle.time * 1000).toISOString()) : null,
+    firstCandleTime: firstTradableCandle ? firstTradableCandle.time : null,
+    lastCandleTime: lastTradableCandle ? lastTradableCandle.time : null,
+  };
+
+  const warmup = {
+    warmupCandlesUsed,
+    warmupStart,
+    warmupStartTime,
+  };
+
+  const tradingDays = countTradingDaysObserved(tradableCandles);
 
   return {
     success: true,
+    sessionIntegrity,
     config: {
       symbol,
       strategyId,
       timeframe,
+      fromDate: requestedRange.fromDate,
+      toDate: requestedRange.toDate,
+      timezone: 'Asia/Kolkata',
       initialCapital,
       sizingModel,
       allocationPct,
@@ -369,6 +586,18 @@ export function runEventBacktest(rawCandles = [], config = {}) {
       maxTradesPerDay,
       maxDailyLossAmount,
     },
+    requestedRange,
+    actualDataRange,
+    warmup,
+    candlesProcessed: tradableCandles.length,
+    tradingDays,
+    totalTrades: posManager.completedTrades.length,
+    pnl: analytics.summary.netPnl,
+    netPnl: analytics.summary.netPnl,
+    fees: analytics.summary.totalCharges || 0,
+    profitFactor: analytics.summary.profitFactor,
+    maxDrawdown: analytics.summary.maxDrawdownPct,
+    expectancy: analytics.summary.expectancy,
     dataStats: validation.stats,
     summary: analytics.summary,
     trades: posManager.completedTrades,

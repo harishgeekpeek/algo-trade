@@ -42,11 +42,11 @@ export async function runAllPhase11ValidationTests() {
 
   // 3. PAPER VALIDATION MILESTONES
   console.log('\n--- Step 3: Paper Validation Milestones ---');
-  assert(getPaperValidationMilestone(10, 30).milestone === 'PRELIMINARY OBSERVATION', '< 50 trades labeled PRELIMINARY OBSERVATION');
-  assert(getPaperValidationMilestone(22, 80).milestone === 'EARLY SAMPLE', '50-100 trades labeled EARLY SAMPLE');
-  assert(getPaperValidationMilestone(30, 150).milestone === 'ADEQUATE SAMPLE', '100-200 trades labeled ADEQUATE SAMPLE');
-  assert(getPaperValidationMilestone(45, 250).milestone === 'STRONGER EVIDENCE', '200-300 trades labeled STRONGER EVIDENCE');
-  assert(getPaperValidationMilestone(60, 350).milestone === 'HIGHER CONFIDENCE SAMPLE', '> 300 trades labeled HIGHER CONFIDENCE SAMPLE');
+  assert(['PRELIMINARY_OBSERVATION', 'PRELIMINARY OBSERVATION'].includes(getPaperValidationMilestone(10, 30).milestone), '< 50 trades labeled PRELIMINARY OBSERVATION');
+  assert(['EARLY_SAMPLE', 'EARLY SAMPLE'].includes(getPaperValidationMilestone(22, 80).milestone), '50-100 trades labeled EARLY SAMPLE');
+  assert(['ADEQUATE_SAMPLE', 'ADEQUATE SAMPLE'].includes(getPaperValidationMilestone(30, 150).milestone), '100-200 trades labeled ADEQUATE SAMPLE');
+  assert(['STRONGER_EVIDENCE', 'STRONGER EVIDENCE'].includes(getPaperValidationMilestone(45, 250).milestone), '200-300 trades labeled STRONGER EVIDENCE');
+  assert(['HIGHER_CONFIDENCE_SAMPLE', 'HIGHER CONFIDENCE SAMPLE'].includes(getPaperValidationMilestone(60, 350).milestone), '> 300 trades labeled HIGHER CONFIDENCE SAMPLE');
 
   // 4. METRICS & JOURNAL RECONCILIATION
   console.log('\n--- Step 4: Metrics & Paper Journal Reconciliation ---');

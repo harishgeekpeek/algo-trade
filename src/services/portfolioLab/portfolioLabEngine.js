@@ -74,7 +74,8 @@ export function runPortfolioCombinationTest(candlesMap = {}, portfolioConfig = {
         strategyId: 'MULTI_CONFLUENCE',
         initialCapital: initialCapital / assetsList.length,
         maxOpenPositions: maxPositions,
-        isIntradayMode: false,
+        isIntradayMode: true,
+        allowResearchOverrides: true,
       });
 
       if (res.success) {

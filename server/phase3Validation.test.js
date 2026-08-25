@@ -113,7 +113,7 @@ export async function runAllPhase3ValidationTests() {
   assert(scC_gross === -500, 'Scenario C: Stop Loss Gross P&L equals -₹500 (100 shares × -₹5 loss)');
 
   // Scenario D: Indian Regulatory Taxes Reconciliation
-  const costCheck = calculateTransactionCosts(100000, true, { preset: 'INDIAN_EQUITY_MIS' });
+  const costCheck = calculateTransactionCosts(100000, true, { preset: 'INDIAN_EQUITY_MIS_V1' });
   const expectedTotal = costCheck.breakdown.brokerage + costCheck.breakdown.stt + costCheck.breakdown.exchangeFee + costCheck.breakdown.gst + costCheck.breakdown.stampDuty + costCheck.breakdown.sebiFee;
   assert(Math.abs(costCheck.totalCost - expectedTotal) < 0.01, 'Scenario D: Total Transaction Costs match exact sum of 6 fee components');
 
@@ -134,16 +134,17 @@ export async function runAllPhase3ValidationTests() {
 
   // 7. DATA QUALITY STRESS TESTING
   console.log('\n--- Step 7: Data Quality Stress Testing ---');
+  const baseStressTs = 1735704000; // 09:30 IST Wednesday
   const dirtyCandles = [
-    { time: 2000, open: 100, high: 105, low: 95, close: 102 },
-    { time: 1000, open: 100, high: 105, low: 95, close: 102 }, // Unsorted
-    { time: 1000, open: 100, high: 105, low: 95, close: 102 }, // Duplicate
-    { time: 3000, open: -10, high: 105, low: 95, close: 102 }, // Invalid price
+    { time: baseStressTs + 120, open: 100, high: 105, low: 95, close: 102 },
+    { time: baseStressTs, open: 100, high: 105, low: 95, close: 102 }, // Unsorted
+    { time: baseStressTs, open: 100, high: 105, low: 95, close: 102 }, // Duplicate
+    { time: baseStressTs + 180, open: -10, high: 105, low: 95, close: 102 }, // Invalid price
   ];
-  const dirtyValRes = validateAndNormalizeCandles(dirtyCandles);
+  const dirtyValRes = validateAndNormalizeCandles(dirtyCandles, { timeframe: '1m' });
   assert(dirtyValRes.stats.duplicatesCount === 1, 'Stress Test: Duplicate candles detected and removed');
   assert(dirtyValRes.stats.invalidCandlesCount === 1, 'Stress Test: Negative price candle rejected');
-  assert(dirtyValRes.candles[0].time === 1000, 'Stress Test: Unsorted candles automatically sorted chronologically');
+  assert(dirtyValRes.candles[0].time === baseStressTs, 'Stress Test: Unsorted candles automatically sorted chronologically');
 
   // 8. DETERMINISM TEST (3 REPEATED RUNS)
   console.log('\n--- Step 8: Determinism Test (3 Consecutive Simulation Runs) ---');

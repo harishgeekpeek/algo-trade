@@ -11,7 +11,7 @@ import { RiskEngine } from '../backtesting/riskEngine.js';
 import { ExecutionSimulator } from '../backtesting/executionSimulator.js';
 import { calculateTransactionCosts } from '../backtesting/transactionCostEngine.js';
 import { calculatePositionSize } from '../backtesting/positionSizer.js';
-import { getISTDateString } from '../backtesting/tradingCalendar.js';
+import { getISTDateString, getTimeframeSeconds } from '../backtesting/tradingCalendar.js';
 
 export const TRADING_MODE = 'PAPER';
 
@@ -118,7 +118,25 @@ export class PaperTradingSession {
     const idempotencyKey = `${symbolKey}:${candle.time}`;
     const candleTimeStr = candle.timeStr || new Date(candle.time * 1000).toISOString();
 
-    // STRICT MONOTONIC CHRONOLOGICAL ORDER INVARIANT
+    // 1. ATOMIC IDEMPOTENCY SET CHECK (Restored and verified across server restarts)
+    if (this.processedCandlesSet.has(idempotencyKey)) {
+      const violationReason = `Duplicate candle ${idempotencyKey} ignored by Idempotency Guard.`;
+      this.signalsAuditLog.push({
+        symbol: candle.symbol,
+        timestamp: candle.time,
+        signal: 'CANDLE_INGESTION_REJECTED',
+        reason: violationReason,
+      });
+
+      return {
+        processed: false,
+        reason: violationReason,
+        isDuplicate: true,
+        isOutOfOrder: false,
+      };
+    }
+
+    // 2. STRICT MONOTONIC CHRONOLOGICAL ORDER INVARIANT
     // Inbound candle timestamps must strictly ascend: candle.time > lastProcessedCandleTimestamp
     const lastTimestamp = this.lastProcessedTimestamps.get(symbolKey);
     if (lastTimestamp !== undefined && candle.time <= lastTimestamp) {
@@ -213,6 +231,8 @@ export class PaperTradingSession {
           const position = {
             id: positionId,
             asset: candle.symbol.toUpperCase(),
+            symbol: candle.symbol.toUpperCase(),
+            side: pending.side,
             type: pending.side,
             rawEntryPrice,
             entryPrice: entryFillPrice,
@@ -230,6 +250,7 @@ export class PaperTradingSession {
 
           this.availableCapital -= posSize.tradeCapital;
           this.openPositions.set(positionId, position);
+          this.riskEngine.recordNewEntry();
 
           if (typeof this.onPositionOpened === 'function') {
             try {
@@ -243,35 +264,46 @@ export class PaperTradingSession {
     }
 
     // STEP B: EVALUATE ACTIVE POSITIONS FOR EXITS (SL / TP / 15:15 IST SQUARE-OFF)
-    for (const [posId, pos] of this.openPositions.entries()) {
-      if (pos.asset === candle.symbol.toUpperCase()) {
-        let exitResult = this.executionSim.evaluateCandleExit(pos, candle);
+    const openPosEntries = Array.from(this.openPositions.entries());
 
-        if (!exitResult.triggered && this.riskEngine.isSquareOffTime(candle.time)) {
-          const exitFillPrice = this.executionSim.calculateExitFillPrice(candle.close, pos.type);
-          exitResult = {
-            triggered: true,
-            reason: 'Intraday 15:15 IST Auto Square-Off ⏰',
-            rawExitPrice: candle.close,
-            exitPrice: exitFillPrice,
-          };
-        }
+    for (const [posId, pos] of openPosEntries) {
+      if (pos.asset !== candle.symbol.toUpperCase()) continue;
 
-        if (exitResult.triggered) {
-          const rawExitPrice = exitResult.rawExitPrice || (exitResult.isGapThrough ? candle.open : (exitResult.reason.includes('Take Profit') ? pos.tp : (exitResult.reason.includes('Square-Off') ? candle.close : pos.sl)));
-          const exitFillPrice = exitResult.exitPrice;
-          const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
-          const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * pos.quantity).toFixed(2));
+      let exitResult = this.executionSim.evaluateCandleExit(pos, candle);
 
+      if (!exitResult.triggered && this.riskEngine.isSquareOffTime(candle.time)) {
+        const rawExitPrice = candle.close;
+        const exitFillPrice = this.executionSim.calculateExitFillPrice(rawExitPrice, pos.side || pos.type);
+        const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
+        const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * pos.quantity).toFixed(2));
+
+        exitResult = {
+          triggered: true,
+          reason: 'Intraday 15:15 IST Auto Square-Off ⏰',
+          rawExitPrice,
+          exitPrice: exitFillPrice,
+          exitFillPrice,
+          exitSlippagePct,
+          exitSlippageAmount,
+          isGapThrough: false,
+        };
+      }
+
+      if (exitResult.triggered) {
+        try {
+          const rawExitPrice = exitResult.rawExitPrice || exitResult.exitPrice;
+          const exitSlippagePct = exitResult.exitSlippagePct !== undefined ? exitResult.exitSlippagePct : 0;
+          const exitSlippageAmount = exitResult.exitSlippageAmount !== undefined ? exitResult.exitSlippageAmount : 0;
           const entrySlippagePct = pos.entrySlippagePct || 0;
           const entrySlippageAmount = pos.entrySlippageAmount || 0;
+
           const actualSlippagePct = Number((entrySlippagePct + exitSlippagePct).toFixed(4));
           const actualSlippageAmount = Number((entrySlippageAmount + exitSlippageAmount).toFixed(2));
 
           const exitTurnover = exitResult.exitPrice * pos.quantity;
-          const exitCostRes = calculateTransactionCosts(exitTurnover, pos.type === 'BUY', { preset: this.costPreset });
+          const exitCostRes = calculateTransactionCosts(exitTurnover, (pos.side || pos.type) === 'BUY', { preset: this.costPreset });
 
-          const grossPnl = pos.type === 'BUY'
+          const grossPnl = (pos.side || pos.type) === 'BUY'
             ? (exitResult.exitPrice - pos.entryPrice) * pos.quantity
             : (pos.entryPrice - exitResult.exitPrice) * pos.quantity;
 
@@ -284,7 +316,9 @@ export class PaperTradingSession {
           const completedTrade = {
             id: pos.id,
             asset: pos.asset,
-            type: pos.type,
+            symbol: pos.asset,
+            side: pos.side || pos.type,
+            type: pos.type || pos.side,
             rawEntryPrice: pos.rawEntryPrice || pos.entryPrice,
             entryPrice: pos.entryPrice,
             rawExitPrice,
@@ -298,6 +332,9 @@ export class PaperTradingSession {
             exitReason: exitResult.reason,
             entryTime: pos.entryTime,
             exitTime: candleTimeStr,
+            signalTimestamp: pos.signalTimestamp ?? pos.auditTrail?.signalTimestamp ?? null,
+            entryTimestamp: pos.entryTimestamp,
+            exitTimestamp: candle.time,
             isAmbiguousIntrabarExit: exitResult.isAmbiguousIntrabarExit || false,
             intrabarResolution: exitResult.intrabarResolution || 'EXACT_SINGLE_TRIGGER',
             intrabarSequenceKnown: exitResult.intrabarSequenceKnown ?? true,
@@ -312,6 +349,12 @@ export class PaperTradingSession {
             slippage: actualSlippagePct,
             slippagePct: actualSlippagePct,
             slippageAmount: actualSlippageAmount,
+            auditTrail: {
+              ...pos.auditTrail,
+              signalTimestamp: pos.signalTimestamp ?? pos.auditTrail?.signalTimestamp ?? null,
+              exitCandleTime: candleTimeStr,
+              exitReason: exitResult.reason,
+            },
           };
 
           this.completedTrades.push(completedTrade);
@@ -329,6 +372,8 @@ export class PaperTradingSession {
               console.error(`[PaperEngine:${this.sessionId}] Error in onPositionClosed hook:`, e.message);
             }
           }
+        } catch (err) {
+          console.error(`[PaperEngine:${this.sessionId}] Error executing position exit:`, err.message);
         }
       }
     }
@@ -361,7 +406,7 @@ export class PaperTradingSession {
           const sl = evalRes.stopLoss || (evalRes.signal === 'BUY' ? candle.close * 0.992 : candle.close * 1.008);
           const tp = evalRes.takeProfit || (evalRes.signal === 'BUY' ? candle.close * 1.020 : candle.close * 0.980);
 
-          const tfSec = this.timeframe === '15m' ? 900 : (this.timeframe === '1h' ? 3600 : 300);
+          const tfSec = getTimeframeSeconds(this.timeframe);
           const expectedFillTimestamp = candle.time + tfSec;
           this.pendingOrders.set(candle.symbol.toUpperCase(), {
             side: evalRes.signal,

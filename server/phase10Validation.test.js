@@ -86,7 +86,18 @@ export async function runAllPhase10ValidationTests() {
   console.log('\n--- Step 7: Final Validation Status Progression ---');
   assert(centerAudit.finalValidationStatus === 'INSUFFICIENT_DATA', 'Assigns INSUFFICIENT_DATA when paper trades < 100 or days < 20');
 
-  const completeCenterAudit = runValidationCenterAudit(mockCandles, { profitFactor: 1.8, totalTrades: 120, dailyPnL: new Array(25).fill({}) });
+  const completeCenterAudit = runValidationCenterAudit(mockCandles, {
+    profitFactor: 1.85,
+    totalTrades: 120,
+    daysObserved: 25,
+    dailyPnL: new Array(25).fill({}),
+    expectancy: 50,
+    maxDrawdownPct: 4.5,
+    top5ContributionPct: 20.0,
+    avgSlippagePct: 0.05,
+    signalMatchPct: 98.0,
+    backtestBaseline: { profitFactor: 2.0, maxDrawdownPct: 8.0, expectancy: 60 },
+  });
   assert(completeCenterAudit.finalValidationStatus === 'PAPER_VALIDATION_COMPLETE', 'Assigns PAPER_VALIDATION_COMPLETE when sample thresholds met');
 
   const totalTimeMs = Date.now() - suiteStartMs;

@@ -39,7 +39,7 @@ export async function runCoreSystemAuditTests() {
   function generateTestCandles(count = 100, trend = 'BULLISH') {
     const candles = [];
     let price = 1000;
-    const baseTime = 1787000000;
+    const baseTime = 1786600000;
 
     for (let i = 0; i < count; i++) {
       if (trend === 'BULLISH') price += (i % 2 === 0 ? 3.5 : -1.0);

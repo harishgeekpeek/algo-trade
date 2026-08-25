@@ -19,6 +19,8 @@ export class RiskEngine {
 
     // Daily tracking state
     this.currentDateKey = null;
+    this.dailyEntriesCount = 0;
+    this.dailyCompletedTradesCount = 0;
     this.dailyTradesCount = 0;
     this.dailyRealizedPnL = 0;
     this.isDailyLossLimitBreached = false;
@@ -30,6 +32,8 @@ export class RiskEngine {
   checkNewDay(dateKey) {
     if (this.currentDateKey !== dateKey) {
       this.currentDateKey = dateKey;
+      this.dailyEntriesCount = 0;
+      this.dailyCompletedTradesCount = 0;
       this.dailyTradesCount = 0;
       this.dailyRealizedPnL = 0;
       this.isDailyLossLimitBreached = false;
@@ -37,10 +41,18 @@ export class RiskEngine {
   }
 
   /**
-   * Record trade completion for daily loss & trades count tracking
+   * Record new position entry to immediately count towards daily trades limit
+   */
+  recordNewEntry() {
+    this.dailyEntriesCount++;
+    this.dailyTradesCount = this.dailyEntriesCount;
+  }
+
+  /**
+   * Record trade completion for daily loss & completed count tracking
    */
   recordCompletedTrade(netPnl) {
-    this.dailyTradesCount++;
+    this.dailyCompletedTradesCount++;
     this.dailyRealizedPnL += netPnl;
 
     if (this.dailyRealizedPnL <= -Math.abs(this.maxDailyLossAmount)) {
@@ -78,7 +90,7 @@ export class RiskEngine {
       return { allowed: false, reason: `Max open positions limit (${this.maxOpenPositions}) reached.` };
     }
 
-    if (this.dailyTradesCount >= this.maxTradesPerDay) {
+    if (this.dailyEntriesCount >= this.maxTradesPerDay) {
       return { allowed: false, reason: `Max daily trades limit (${this.maxTradesPerDay}) reached.` };
     }
 

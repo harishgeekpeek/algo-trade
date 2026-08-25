@@ -52,11 +52,20 @@ export function calculateEmpiricalSignalMatch(paperSignals = [], backtestSignals
     } else if (pSig.canonicalSignal) {
       expectedSignal = pSig.canonicalSignal;
     } else {
-      // Direct strategy signal recorded in live execution audit
-      expectedSignal = pSig.signal;
+      // No authoritative baseline available - strictly null
+      expectedSignal = null;
     }
 
-    if (pSig.signal === expectedSignal) {
+    if (expectedSignal === null) {
+      mismatches.push({
+        symbol: pSig.symbol,
+        timestamp: pSig.timestamp,
+        paperSignal: pSig.signal,
+        expectedSignal: null,
+        status: "INSUFFICIENT_DATA",
+        reason: "No authoritative baseline backtest or historical candle slice available to verify signal",
+      });
+    } else if (pSig.signal === expectedSignal) {
       matchedSignals++;
     } else {
       mismatchedSignals++;
@@ -65,18 +74,27 @@ export function calculateEmpiricalSignalMatch(paperSignals = [], backtestSignals
         timestamp: pSig.timestamp,
         paperSignal: pSig.signal,
         expectedSignal,
-        reason: pSig.reason,
+        status: "MISMATCH",
+        reason: pSig.reason || `Signal mismatch: paper=${pSig.signal} vs expected=${expectedSignal}`,
       });
     }
   }
 
-  const totalAudited = matchedSignals + mismatchedSignals;
-  const signalMatchPct = totalAudited > 0 ? Number(((matchedSignals / totalAudited) * 100).toFixed(2)) : null;
+  const verifiableCount = matchedSignals + mismatchedSignals;
+  const totalAudited = validPaperSignals.length;
+
+  // If no authoritative baseline exists for any signal, signalMatchPct must be null with INSUFFICIENT_DATA
+  const signalMatchPct = verifiableCount > 0 ? Number(((matchedSignals / verifiableCount) * 100).toFixed(2)) : null;
+  const status = verifiableCount === 0
+    ? "INSUFFICIENT_DATA"
+    : (signalMatchPct === 100 ? "PASS" : (signalMatchPct >= 95 ? "ACCEPTABLE" : "DEGRADED"));
 
   return {
+    status,
     totalAudited,
     matchedSignals,
     mismatchedSignals,
+    unverifiedSignals: totalAudited - verifiableCount,
     signalMatchPct,
     mismatches,
   };

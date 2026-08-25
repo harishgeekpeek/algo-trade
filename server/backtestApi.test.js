@@ -78,9 +78,11 @@ export async function runAllPhase2ApiTests() {
           symbol: 'RELIANCE',
           timeframe: '1m',
           strategyId: 'MULTI_CONFLUENCE',
+          fromDate: '2026-08-01',
+          toDate: '2026-08-20',
           initialCapital: 100000,
           sizingModel: 'FIXED_CAPITAL_ALLOCATION',
-          costPreset: 'INDIAN_EQUITY_MIS',
+          costPreset: 'INDIAN_EQUITY_MIS_V1',
         }),
       });
 

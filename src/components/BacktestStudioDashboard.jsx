@@ -37,7 +37,9 @@ export default function BacktestStudioDashboard({ onClose }) {
 
   // Configuration Form State
   const [symbol, setSymbol] = useState('RELIANCE');
-  const [timeframe, setTimeframe] = useState('1m');
+  const [timeframe, setTimeframe] = useState('5m');
+  const [fromDate, setFromDate] = useState('2026-08-01');
+  const [toDate, setToDate] = useState('2026-08-25');
   const [initialCapital, setInitialCapital] = useState(100000);
   const [strategyId, setStrategyId] = useState('MULTI_CONFLUENCE');
   const [sizingModel, setSizingModel] = useState('FIXED_CAPITAL_ALLOCATION');
@@ -47,7 +49,7 @@ export default function BacktestStudioDashboard({ onClose }) {
   const [stopLossPct, setStopLossPct] = useState(0.8);
   const [takeProfitPct, setTakeProfitPct] = useState(2.0);
   const [slippagePct, setSlippagePct] = useState(0.05);
-  const [costPreset, setCostPreset] = useState('INDIAN_EQUITY_MIS');
+  const [costPreset, setCostPreset] = useState('INDIAN_EQUITY_MIS_V1');
   const [collisionMode, setCollisionMode] = useState('CONSERVATIVE');
   const [executionModel, setExecutionModel] = useState('NEXT_CANDLE_OPEN');
   const [lastEntryTimeStr, setLastEntryTimeStr] = useState('15:00');
@@ -55,6 +57,45 @@ export default function BacktestStudioDashboard({ onClose }) {
   const [maxOpenPositions, setMaxOpenPositions] = useState(10);
   const [maxTradesPerDay, setMaxTradesPerDay] = useState(10);
   const [maxDailyLossAmount, setMaxDailyLossAmount] = useState(5000);
+
+  // Timeframe Retention Constraints & Date Range Validation
+  const maxRetentionDays = timeframe === '1m' ? 7 : (['2m', '5m', '15m', '30m', '1h'].includes(timeframe) ? 60 : 3650);
+
+  const calculateRetentionValidation = () => {
+    if (!fromDate || !toDate) return { isValid: false, message: 'Both From Date and To Date are required.' };
+    if (fromDate > toDate) return { isValid: false, message: 'From Date cannot be after To Date.' };
+
+    const fromMs = new Date(`${fromDate}T00:00:00+05:30`).getTime();
+    const nowMs = Date.now();
+    const daysAgo = Math.ceil((nowMs - fromMs) / (1000 * 60 * 60 * 24));
+
+    if (daysAgo > maxRetentionDays) {
+      const rec = timeframe === '1m' ? '5m, 15m (up to 60 days) or 1d (multi-year)' : '1d (Daily for multi-year)';
+      return {
+        isValid: false,
+        message: `Timeframe "${timeframe}" supports maximum ${maxRetentionDays} days of data (${daysAgo} days requested). Please select ${rec} or adjust dates.`,
+      };
+    }
+    return { isValid: true, message: null };
+  };
+
+  const retentionStatus = calculateRetentionValidation();
+  const isDateRangeValid = retentionStatus.isValid;
+  const dateRangeErrorMessage = retentionStatus.message;
+
+  const applyDatePreset = (preset) => {
+    const end = new Date();
+    const start = new Date();
+    if (preset === 'YTD') {
+      const year = end.getFullYear();
+      setFromDate(`${year}-01-01`);
+      setToDate(end.toISOString().split('T')[0]);
+    } else {
+      start.setDate(start.getDate() - Number(preset));
+      setFromDate(start.toISOString().split('T')[0]);
+      setToDate(end.toISOString().split('T')[0]);
+    }
+  };
 
   // Execution & Output State
   const [isRunning, setIsRunning] = useState(false);
@@ -92,6 +133,11 @@ export default function BacktestStudioDashboard({ onClose }) {
   // Run Backtest Action
   const handleRunBacktest = async (e) => {
     e.preventDefault();
+    if (!isDateRangeValid) {
+      setErrorMessage(dateRangeErrorMessage || 'Invalid date range.');
+      return;
+    }
+
     setIsRunning(true);
     setErrorMessage('');
     setCurrentResult(null);
@@ -100,6 +146,8 @@ export default function BacktestStudioDashboard({ onClose }) {
       symbol,
       strategyId,
       timeframe,
+      fromDate,
+      toDate,
       initialCapital: Number(initialCapital),
       sizingModel,
       allocationPct: Number(allocationPct),
@@ -177,6 +225,9 @@ export default function BacktestStudioDashboard({ onClose }) {
   };
 
   const filteredTrades = getFilteredTrades();
+  const summary = currentResult?.summaryMetrics || currentResult?.summary || {};
+  const dataQuality = currentResult?.dataQuality || currentResult?.dataStats || {};
+  const assumptions = currentResult?.executionAssumptions || currentResult?.config || {};
 
   return (
     <div className="fixed inset-0 z-50 bg-[#0a0e17] text-white flex flex-col overflow-hidden font-sans">
@@ -349,14 +400,20 @@ export default function BacktestStudioDashboard({ onClose }) {
                     <label className="text-[11px] font-semibold text-gray-400 block mb-1">Timeframe</label>
                     <select
                       value={timeframe}
-                      onChange={(e) => setTimeframe(e.target.value)}
+                      onChange={(e) => {
+                        const newTf = e.target.value;
+                        setTimeframe(newTf);
+                        if (newTf === '1m') {
+                          applyDatePreset(7);
+                        }
+                      }}
                       className="w-full bg-gray-950 border border-gray-800 text-white rounded-xl px-2.5 py-1.5 focus:outline-none focus:border-orange-500 font-mono"
                     >
-                      <option value="1m">1m Intraday</option>
-                      <option value="5m">5m Intraday</option>
-                      <option value="15m">15m Intraday</option>
-                      <option value="1h">1h Swing</option>
-                      <option value="1d">1d Daily</option>
+                      <option value="1m">1m Intraday (Max 7 Days)</option>
+                      <option value="5m">5m Intraday (Max 60 Days)</option>
+                      <option value="15m">15m Intraday (Max 60 Days)</option>
+                      <option value="1h">1h Swing (Max 60 Days)</option>
+                      <option value="1d">1d Daily (Multi-Year)</option>
                     </select>
                   </div>
 
@@ -442,7 +499,7 @@ export default function BacktestStudioDashboard({ onClose }) {
                       onChange={(e) => setCostPreset(e.target.value)}
                       className="w-full bg-gray-950 border border-gray-800 text-white rounded-xl px-2 py-1.5 focus:outline-none focus:border-orange-500 font-mono text-[11px]"
                     >
-                      <option value="INDIAN_EQUITY_MIS">NSE Intraday MIS</option>
+                      <option value="INDIAN_EQUITY_MIS_V1">NSE Intraday MIS (INDIAN_EQUITY_MIS_V1)</option>
                       <option value="FLAT_PERCENTAGE">0.1% Flat Fee</option>
                       <option value="ZERO_COST">Zero Cost</option>
                     </select>
@@ -484,11 +541,88 @@ export default function BacktestStudioDashboard({ onClose }) {
                   </div>
                 </div>
 
+                {/* Date Range Selector (Asia/Kolkata IST) */}
+                <div className="p-3 bg-gray-950/80 border border-gray-800 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-gray-300 uppercase tracking-wide flex items-center gap-1.5 font-mono">
+                      <Calendar size={13} className="text-orange-400" />
+                      Date Range (Asia/Kolkata IST)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {timeframe === '1m' ? (
+                        <button
+                          type="button"
+                          onClick={() => applyDatePreset(7)}
+                          className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-orange-500/20 text-orange-400 hover:bg-orange-500/30 rounded border border-orange-500/30 transition"
+                        >
+                          7D
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => applyDatePreset(7)}
+                            className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-gray-800 text-gray-300 hover:bg-gray-700 rounded transition"
+                          >
+                            7D
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyDatePreset(30)}
+                            className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-gray-800 text-gray-300 hover:bg-gray-700 rounded transition"
+                          >
+                            30D
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyDatePreset(60)}
+                            className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-gray-800 text-gray-300 hover:bg-gray-700 rounded transition"
+                          >
+                            60D
+                          </button>
+                          {timeframe === '1d' && (
+                            <button
+                              type="button"
+                              onClick={() => applyDatePreset('YTD')}
+                              className="px-1.5 py-0.5 text-[9px] font-mono font-bold bg-gray-800 text-gray-300 hover:bg-gray-700 rounded transition"
+                            >
+                              YTD
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] font-semibold text-gray-400 block mb-1">From Date</label>
+                      <input
+                        type="date"
+                        value={fromDate}
+                        onChange={(e) => setFromDate(e.target.value)}
+                        className="w-full bg-gray-900 border border-gray-800 text-white rounded-xl px-2 py-1.5 focus:outline-none focus:border-orange-500 font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-semibold text-gray-400 block mb-1">To Date</label>
+                      <input
+                        type="date"
+                        value={toDate}
+                        onChange={(e) => setToDate(e.target.value)}
+                        className="w-full bg-gray-900 border border-gray-800 text-white rounded-xl px-2 py-1.5 focus:outline-none focus:border-orange-500 font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+                  {dateRangeErrorMessage && (
+                    <p className="text-[10px] text-red-400 font-medium">{dateRangeErrorMessage}</p>
+                  )}
+                </div>
+
                 {/* Submit Action Button */}
                 <button
                   type="submit"
-                  disabled={isRunning}
-                  className="w-full mt-2 py-2.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 font-black text-slate-950 rounded-xl transition shadow-lg shadow-orange-500/20 flex items-center justify-center gap-2 font-mono"
+                  disabled={isRunning || !isDateRangeValid}
+                  className="w-full mt-2 py-2.5 bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 disabled:opacity-40 disabled:cursor-not-allowed font-black text-slate-950 rounded-xl transition shadow-lg shadow-orange-500/20 flex items-center justify-center gap-2 font-mono"
                 >
                   {isRunning ? (
                     <span>Running Backtest...</span>
@@ -531,11 +665,11 @@ export default function BacktestStudioDashboard({ onClose }) {
                     {/* Net Profit Card */}
                     <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-3.5 font-mono shadow-md">
                       <span className="text-[10px] text-gray-400 font-sans block uppercase font-bold">Net Profit</span>
-                      <div className={`text-lg font-black mt-1 ${currentResult.summaryMetrics.netPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                        ₹{currentResult.summaryMetrics.netPnl?.toLocaleString('en-IN')}
+                      <div className={`text-lg font-black mt-1 ${(summary.netPnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                        ₹{summary.netPnl !== undefined ? summary.netPnl.toLocaleString('en-IN') : '0'}
                       </div>
-                      <span className={`text-[10px] font-bold ${currentResult.summaryMetrics.returnPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-                        {currentResult.summaryMetrics.returnPct >= 0 ? '+' : ''}{currentResult.summaryMetrics.returnPct}% Return
+                      <span className={`text-[10px] font-bold ${(summary.returnPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                        {(summary.returnPct ?? 0) >= 0 ? '+' : ''}{summary.returnPct ?? 0}% Return
                       </span>
                     </div>
 
@@ -543,10 +677,10 @@ export default function BacktestStudioDashboard({ onClose }) {
                     <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-3.5 font-mono shadow-md">
                       <span className="text-[10px] text-gray-400 font-sans block uppercase font-bold">Win Rate</span>
                       <div className="text-lg font-black text-white mt-1">
-                        {currentResult.summaryMetrics.winRatePct}%
+                        {summary.winRatePct ?? 0}%
                       </div>
                       <span className="text-[10px] text-gray-400">
-                        {currentResult.summaryMetrics.winningTrades} W / {currentResult.summaryMetrics.losingTrades} L ({currentResult.summaryMetrics.totalTrades} Total)
+                        {summary.winningTrades ?? 0} W / {summary.losingTrades ?? 0} L ({summary.totalTrades ?? 0} Total)
                       </span>
                     </div>
 
@@ -554,10 +688,10 @@ export default function BacktestStudioDashboard({ onClose }) {
                     <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-3.5 font-mono shadow-md">
                       <span className="text-[10px] text-gray-400 font-sans block uppercase font-bold">Profit Factor</span>
                       <div className="text-lg font-black text-orange-400 mt-1">
-                        {currentResult.summaryMetrics.profitFactor}
+                        {summary.profitFactor ?? 0}
                       </div>
                       <span className="text-[10px] text-gray-400">
-                        Expectancy: ₹{currentResult.summaryMetrics.expectancy}
+                        Expectancy: ₹{summary.expectancy ?? 0}
                       </span>
                     </div>
 
@@ -565,31 +699,56 @@ export default function BacktestStudioDashboard({ onClose }) {
                     <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-3.5 font-mono shadow-md">
                       <span className="text-[10px] text-gray-400 font-sans block uppercase font-bold">Sharpe / Max DD</span>
                       <div className="text-lg font-black text-white mt-1">
-                        {currentResult.summaryMetrics.sharpeRatio} <span className="text-xs text-red-400 font-normal">(-{currentResult.summaryMetrics.maxDrawdownPct}%)</span>
+                        {summary.sharpeRatio ?? 0} <span className="text-xs text-red-400 font-normal">(-{summary.maxDrawdownPct ?? 0}%)</span>
                       </div>
                       <span className="text-[10px] text-gray-400">
-                        Sortino: {currentResult.summaryMetrics.sortinoRatio}
+                        Sortino: {summary.sortinoRatio ?? 0}
                       </span>
                     </div>
 
                   </div>
 
                   {/* DATA QUALITY & ASSUMPTIONS BANNER */}
-                  <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-4 text-xs font-mono flex flex-wrap items-center justify-between gap-4">
-                    <div className="flex items-center gap-4 text-gray-300">
-                      <div><strong className="text-gray-400">Loaded:</strong> {currentResult.dataQuality?.totalRaw} candles</div>
-                      <div><strong className="text-gray-400">Valid:</strong> {currentResult.dataQuality?.validCandles}</div>
-                      <div><strong className="text-gray-400">Duplicates Removed:</strong> {currentResult.dataQuality?.duplicatesCount}</div>
-                      <div><strong className="text-gray-400">Trading Days:</strong> {currentResult.dataQuality?.tradingDaysCount}</div>
+                  <div className="bg-gray-900/90 border border-gray-800 rounded-2xl p-4 text-xs font-mono space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-2">
+                      <div className="flex items-center gap-2 text-orange-400 font-bold">
+                        <Calendar size={14} />
+                        <span>
+                          Range: {currentResult.requestedRange?.fromDate || currentResult.startDate} → {currentResult.requestedRange?.toDate || currentResult.endDate} (IST)
+                        </span>
+                      </div>
+                      {currentResult.warmup && currentResult.warmup.warmupCandlesUsed > 0 && (
+                        <span className="text-[11px] text-cyan-400 bg-cyan-950/60 px-2 py-0.5 rounded border border-cyan-800">
+                          Warmup: {currentResult.warmup.warmupCandlesUsed} indicator candles
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 bg-orange-500/10 text-orange-400 border border-orange-500/20 rounded font-bold">
-                        {currentResult.executionAssumptions?.executionModel}
-                      </span>
-                      <span className="px-2 py-0.5 bg-gray-800 text-gray-300 rounded">
-                        {currentResult.executionAssumptions?.collisionMode} Intrabar
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-4 text-gray-300">
+                        <div><strong className="text-gray-400">Tradable Candles:</strong> {currentResult.candlesProcessed ?? dataQuality?.validCandles ?? 0}</div>
+                        <div><strong className="text-gray-400">Trading Days:</strong> {currentResult.tradingDays ?? dataQuality?.tradingDaysCount ?? 0}</div>
+                        <div><strong className="text-gray-400">Duplicates Removed:</strong> {dataQuality?.duplicatesCount ?? 0}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 bg-orange-500/10 text-orange-400 border border-orange-500/20 rounded font-bold">
+                          {assumptions?.executionModel || 'NEXT_CANDLE_OPEN'}
+                        </span>
+                        <span className="px-2 py-0.5 bg-gray-800 text-gray-300 rounded">
+                          {assumptions?.collisionMode || 'CONSERVATIVE'} Intrabar
+                        </span>
+                      </div>
                     </div>
+
+                    {/* Incomplete Session Integrity Warning */}
+                    {currentResult.sessionIntegrity?.hasIncompleteSession && (
+                      <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-300 text-xs flex items-start gap-2.5">
+                        <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <strong className="font-bold block">Incomplete Final Trading Session (END_OF_DATA):</strong>
+                          <span>{currentResult.sessionIntegrity.warning || 'Results include an incomplete final trading session terminated prior to 15:15 IST square-off.'}</span>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* TRADE LEDGER TABLE WITH FILTERS */}

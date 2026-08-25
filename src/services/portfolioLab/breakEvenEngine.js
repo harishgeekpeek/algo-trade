@@ -22,7 +22,8 @@ export function calculateBreakEvenThresholds(candles = [], config = {}) {
       strategyId,
       initialCapital,
       slippagePct: slip,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (res.success && res.summary.totalTrades > 0 && res.summary.netPnl <= 0) {
@@ -53,7 +54,8 @@ export function testParameterNeighborhood(candles = [], config = {}) {
       strategyId,
       initialCapital,
       stopLossPct: slVal,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
     if (res.success) {
       neighborPnlList.push(res.summary.netPnl);

@@ -95,7 +95,9 @@ export function comparePaperAndBacktestTrades(backtestTrades = [], paperTrades =
     const bt = backtestTrades[i] || null;
     const pt = paperTrades[i] || null;
 
-    const isMatch = bt && pt && bt.type === pt.type && Math.abs((bt.netPnl || bt.pnl || 0) - (pt.netPnl || pt.pnl || 0)) < 1.0;
+    const btSide = bt ? (bt.side || bt.type) : null;
+    const ptSide = pt ? (pt.side || pt.type) : null;
+    const isMatch = bt && pt && btSide === ptSide && Math.abs((bt.netPnl || bt.pnl || 0) - (pt.netPnl || pt.pnl || 0)) < 1.0;
 
     comparisonList.push({
       tradeIndex: i + 1,
@@ -105,7 +107,8 @@ export function comparePaperAndBacktestTrades(backtestTrades = [], paperTrades =
         entryPrice: bt.entryPrice,
         exitTime: bt.exitTime,
         exitPrice: bt.exitPrice,
-        side: bt.type,
+        side: btSide,
+        type: btSide,
         quantity: bt.quantity || bt.amount,
         netPnl: bt.netPnl || bt.pnl,
         exitReason: bt.exitReason || bt.reason,
@@ -115,7 +118,8 @@ export function comparePaperAndBacktestTrades(backtestTrades = [], paperTrades =
         entryPrice: pt.entryPrice,
         exitTime: pt.exitTime,
         exitPrice: pt.exitPrice,
-        side: pt.type,
+        side: ptSide,
+        type: ptSide,
         quantity: pt.quantity || pt.amount,
         netPnl: pt.netPnl || pt.pnl,
         exitReason: pt.exitReason || pt.reason,

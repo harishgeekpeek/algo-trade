@@ -29,7 +29,7 @@ export function generatePaperSessionScorecard(paperMetrics = {}, backtestMetrics
     backtestId: backtestMetrics.backtestId || null,
     paperProfitFactor: paperPF,
     backtestPaperDeviationPct: pfDiffPct,
-    signalMatchPct: paperMetrics.signalMatchPct ?? 100.0,
+    signalMatchPct: Number.isFinite(paperMetrics.signalMatchPct) ? paperMetrics.signalMatchPct : null,
     healthScore: health.healthScore,
     status: health.status,
     statusColor: health.statusColor,

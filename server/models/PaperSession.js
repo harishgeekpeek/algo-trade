@@ -1,8 +1,9 @@
 import mongoose from 'mongoose';
 
 const PaperSessionSchema = new mongoose.Schema({
-  sessionId: { type: String, required: true, unique: true },
+  sessionId: { type: String, required: true, unique: true, index: true },
   userId: { type: String, required: true, index: true },
+  accountId: { type: String, default: 'ACT-492104', index: true },
   tradingMode: { type: String, default: 'PAPER' },
   status: { type: String, default: 'CREATED' },
   symbols: { type: Array, required: true },
@@ -20,8 +21,8 @@ const PaperSessionSchema = new mongoose.Schema({
   signalsAuditLog: { type: Array, default: [] },
   riskEngineState: { type: Object, default: {} },
   processedCandles: { type: Array, default: [] },
+  lastProcessedTimestamps: { type: Array, default: [] },
   createdAt: { type: Date, default: Date.now },
 });
 
 export default mongoose.models.PaperSession || mongoose.model('PaperSession', PaperSessionSchema);
-

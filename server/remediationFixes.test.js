@@ -1025,6 +1025,11 @@ export async function runRemediationFixesTests() {
     totalTrades: 105,
     profitFactor: 2.10,
     expectancy: 150,
+    maxDrawdownPct: 4.0,
+    top5ContributionPct: 30.0,
+    avgSlippagePct: 0.05,
+    signalMatchPct: 98.0,
+    backtestBaseline: { profitFactor: 2.0, maxDrawdownPct: 8.0, expectancy: 100 },
     returnPct: 8.5,
     // Note: No dailyPnL array present!
   };
@@ -1040,12 +1045,14 @@ export async function runRemediationFixesTests() {
     const dayStr = d < 10 ? `0${d}` : `${d}`;
     trades20Days.push({
       netPnl: 100,
+      actualSlippagePct: 0.05,
       exitTime: `2026-08-${dayStr}T10:00:00Z`,
     });
   }
   for (let extra = 0; extra < 80; extra++) {
     trades20Days.push({
       netPnl: 50,
+      actualSlippagePct: 0.05,
       exitTime: `2026-08-20T11:00:00Z`,
     });
   }
@@ -1053,6 +1060,9 @@ export async function runRemediationFixesTests() {
   const auditTradesDirect = runValidationCenterAudit([], {
     completedTrades: trades20Days,
     profitFactor: 1.95,
+    maxDrawdownPct: 3.5,
+    signalMatchPct: 98.0,
+    backtestBaseline: { profitFactor: 2.0, maxDrawdownPct: 8.0, expectancy: 100 },
   });
   assert(auditTradesDirect.paperValidationThresholds.daysObserved === 20, 'Remediation 24.4: Computes exact 20 unique IST days from completedTrades array');
   assert(auditTradesDirect.paperValidationThresholds.tradesObserved === 100, 'Remediation 24.5: Computes 100 trades from completedTrades array');
@@ -1312,6 +1322,7 @@ export async function runRemediationFixesTests() {
     top5ContributionPct: 35.0,
     avgSlippagePct: 0.06,
     signalMatchPct: 98.5,
+    backtestBaseline: { profitFactor: 2.0, maxDrawdownPct: 8.0, expectancy: 100 },
   });
   assert(allPassAudit.finalValidationStatus === 'PAPER_VALIDATION_COMPLETE', 'Remediation 29.8: PAPER_VALIDATION_COMPLETE awarded when ALL 10 gates pass');
   assert(allPassAudit.validationGates.allGatesPassed === true, 'Remediation 29.9: allGatesPassed is true');

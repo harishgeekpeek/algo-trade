@@ -7,6 +7,7 @@
 
 import { PaperTradingSession } from './paperEngine.js';
 import { runEventBacktest } from '../backtesting/eventBacktester.js';
+import { calculateEmpiricalSignalMatch } from '../paperValidation/signalMatchAuditor.js';
 
 export async function runHistoricalReplay(rawCandles = [], config = {}) {
   const {
@@ -14,7 +15,7 @@ export async function runHistoricalReplay(rawCandles = [], config = {}) {
     strategyId = 'MULTI_CONFLUENCE',
     initialCapital = 100000,
     timeframe = '5m',
-    costPreset = 'INDIAN_EQUITY_MIS',
+    costPreset = 'INDIAN_EQUITY_MIS_V1',
     slippagePct = 0.05,
   } = config;
 
@@ -67,10 +68,17 @@ export async function runHistoricalReplay(rawCandles = [], config = {}) {
     isIntradayMode: true,
   });
 
-  // 4. Calculate Deviation Metrics
+  // 4. Calculate Empirical Candle-by-Candle Signal Matching
+  const paperSignals = session.signalsAuditLog || [];
+  const backtestSignals = backtestRes.signalsAuditLog || backtestRes.signals || [];
+  const signalAudit = calculateEmpiricalSignalMatch(paperSignals, backtestSignals, {
+    strategyId,
+    symbol,
+  });
+
   const backtestTradeCount = backtestRes.trades ? backtestRes.trades.length : 0;
   const paperTradeCount = paperPortfolio.completedTrades.length;
-  const signalMatchPct = backtestTradeCount === paperTradeCount ? 100.0 : Number(((Math.min(backtestTradeCount, paperTradeCount) / Math.max(backtestTradeCount, paperTradeCount)) * 100).toFixed(1));
+  const signalMatchPct = signalAudit.signalMatchPct ?? (signalAudit.totalAudited === 0 ? 100.0 : null);
 
   const backtestNetPnl = backtestRes.summary ? backtestRes.summary.netPnl : 0;
   const paperNetPnl = paperPortfolio.realizedPnL;
@@ -82,8 +90,12 @@ export async function runHistoricalReplay(rawCandles = [], config = {}) {
     totalCandlesReplayed: rawCandles.length,
     paperSession: paperPortfolio,
     backtestResult: backtestRes.summary,
+    signalAudit,
     deviationMetrics: {
       signalMatchPct,
+      matchedSignals: signalAudit.matchedSignals,
+      mismatchedSignals: signalAudit.mismatchedSignals,
+      totalAuditedSignals: signalAudit.totalAudited,
       backtestTradeCount,
       paperTradeCount,
       backtestNetPnl,

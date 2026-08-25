@@ -192,6 +192,7 @@ export function getCandleBoundary(timestampSec, timeframe = '1m') {
   if (timeframe === '1m') return Math.floor(timestampSec / 60) * 60;
   if (timeframe === '5m') return Math.floor(timestampSec / 300) * 300;
   if (timeframe === '15m') return Math.floor(timestampSec / 900) * 900;
+  if (timeframe === '30m') return Math.floor(timestampSec / 1800) * 1800;
   if (timeframe === '1h') {
     // NSE 1-hour session anchor: 09:15 IST (UTC+5:30 = 19,800s; anchored at :15 min = 900s)
     const istOffsetSec = 19800;

@@ -57,8 +57,8 @@ export function detectPerformanceDegradation(paperMetrics = {}, backtestMetrics 
   }
 
   // Alert 5: Signal Mismatch Rate
-  const signalMatch = paperMetrics.signalMatchPct ?? 100;
-  if (signalMatch < 95) {
+  const signalMatch = Number.isFinite(paperMetrics.signalMatchPct) ? paperMetrics.signalMatchPct : null;
+  if (signalMatch !== null && signalMatch < 95) {
     alerts.push({
       type: 'SIGNAL_MISMATCH',
       severity: 'MEDIUM',

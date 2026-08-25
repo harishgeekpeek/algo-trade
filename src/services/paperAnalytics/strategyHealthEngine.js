@@ -38,7 +38,7 @@ export function calculateStrategyHealthScore(paperMetrics = {}, backtestMetrics 
   const winRate = paperMetrics.winRatePct || 0;
   const maxDD = paperMetrics.maxDrawdownPct || 0;
   const netPnl = paperMetrics.netPnL || 0;
-  const signalMatch = paperMetrics.signalMatchPct ?? 100;
+  const signalMatch = Number.isFinite(paperMetrics.signalMatchPct) ? paperMetrics.signalMatchPct : null;
 
   // Deduction 1: Net P&L Loss
   if (netPnl < 0) {
@@ -64,7 +64,7 @@ export function calculateStrategyHealthScore(paperMetrics = {}, backtestMetrics 
   }
 
   // Deduction 4: Signal Mismatches
-  if (signalMatch < 90) {
+  if (signalMatch !== null && signalMatch < 90) {
     score -= 15;
     warnings.push(`Signal consistency degraded (${signalMatch}% match rate).`);
   }

@@ -1,6 +1,7 @@
 /**
- * Execution Simulator Module
- * Simulates order fills, slippage, gap-through stop losses, and intrabar SL/TP collision rules.
+ * Execution Simulator Module (Phase 12 Core Audit Fixed)
+ * Simulates order fills, empirical slippage, gap-through stop losses, and intrabar SL/TP collision rules.
+ * Strictly calculates slippage relative to actual intended execution reference price (rawPrice).
  */
 
 export class ExecutionSimulator {
@@ -12,19 +13,23 @@ export class ExecutionSimulator {
 
   /**
    * Calculate fill price for order entry with slippage
+   * BUY: pays higher price (rawPrice * (1 + slippage))
+   * SELL: receives lower price (rawPrice * (1 - slippage))
    */
-  calculateEntryFillPrice(rawPrice, side) {
-    const slippageMultiplier = side === 'BUY' ? 1 + this.slippagePct / 100 : 1 - this.slippagePct / 100;
+  calculateEntryFillPrice(rawPrice, side = 'BUY') {
+    const isBuy = String(side).toUpperCase() === 'BUY';
+    const slippageMultiplier = isBuy ? 1 + this.slippagePct / 100 : 1 - this.slippagePct / 100;
     return Number((rawPrice * slippageMultiplier).toFixed(2));
   }
 
   /**
    * Calculate fill price for order exit with slippage
+   * Exiting BUY position = Selling -> receives lower price (rawPrice * (1 - slippage))
+   * Exiting SELL position = Buying back -> pays higher price (rawPrice * (1 + slippage))
    */
-  calculateExitFillPrice(rawPrice, side) {
-    // Exiting BUY position = Selling -> lower price fill
-    // Exiting SELL position = Buying back -> higher price fill
-    const slippageMultiplier = side === 'BUY' ? 1 - this.slippagePct / 100 : 1 + this.slippagePct / 100;
+  calculateExitFillPrice(rawPrice, side = 'BUY') {
+    const isBuy = String(side).toUpperCase() === 'BUY';
+    const slippageMultiplier = isBuy ? 1 - this.slippagePct / 100 : 1 + this.slippagePct / 100;
     return Number((rawPrice * slippageMultiplier).toFixed(2));
   }
 
@@ -32,7 +37,8 @@ export class ExecutionSimulator {
    * Evaluate active position against current OHLC candle for SL / TP / Gap-through exits
    */
   evaluateCandleExit(position, candle) {
-    const isBuy = position.type === 'BUY';
+    const side = (position.side || position.type || 'BUY').toUpperCase();
+    const isBuy = side === 'BUY';
     const slHit = isBuy ? candle.low <= position.sl : candle.high >= position.sl;
     const tpHit = isBuy ? candle.high >= position.tp : candle.low <= position.tp;
 
@@ -40,14 +46,24 @@ export class ExecutionSimulator {
       return { triggered: false };
     }
 
+    const qty = position.quantity || 1;
+
     // CONSERVATIVE vs OPTIMISTIC Collision Resolution
     if (slHit && tpHit) {
       if (this.collisionMode === 'OPTIMISTIC') {
-        const exitPrice = this.calculateExitFillPrice(position.tp, position.type);
+        const rawExitPrice = position.tp;
+        const exitFillPrice = this.calculateExitFillPrice(rawExitPrice, side);
+        const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
+        const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * qty).toFixed(2));
+
         return {
           triggered: true,
           reason: 'Take Profit Target Hit (Optimistic Intrabar Collision Rule) 🎯',
-          exitPrice,
+          rawExitPrice,
+          exitPrice: exitFillPrice,
+          exitFillPrice,
+          exitSlippagePct,
+          exitSlippageAmount,
           isGapThrough: false,
           isAmbiguousIntrabarExit: true,
           intrabarResolution: 'OPTIMISTIC_TP',
@@ -56,12 +72,20 @@ export class ExecutionSimulator {
           assumptionNote: 'The simulator selected TP first as an optimistic modeling assumption; actual tick sequence is unknown from OHLC data.',
         };
       } else {
-        // CONSERVATIVE default
-        const exitPrice = this.calculateExitFillPrice(position.sl, position.type);
+        // CONSERVATIVE default: SL First
+        const rawExitPrice = position.sl;
+        const exitFillPrice = this.calculateExitFillPrice(rawExitPrice, side);
+        const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
+        const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * qty).toFixed(2));
+
         return {
           triggered: true,
           reason: 'Stop Loss Hit (Conservative Intrabar Collision Rule) 🛑',
-          exitPrice,
+          rawExitPrice,
+          exitPrice: exitFillPrice,
+          exitFillPrice,
+          exitSlippagePct,
+          exitSlippageAmount,
           isGapThrough: false,
           isAmbiguousIntrabarExit: true,
           intrabarResolution: 'CONSERVATIVE_SL',
@@ -86,11 +110,18 @@ export class ExecutionSimulator {
         isGapThrough = true;
       }
 
-      const exitPrice = this.calculateExitFillPrice(rawExitPrice, position.type);
+      const exitFillPrice = this.calculateExitFillPrice(rawExitPrice, side);
+      const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
+      const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * qty).toFixed(2));
+
       return {
         triggered: true,
         reason: isGapThrough ? 'Gap-Through Stop Loss Hit 🛑⚡' : 'Stop Loss Hit 🛑',
-        exitPrice,
+        rawExitPrice,
+        exitPrice: exitFillPrice,
+        exitFillPrice,
+        exitSlippagePct,
+        exitSlippageAmount,
         isGapThrough,
         isAmbiguousIntrabarExit: false,
         intrabarResolution: 'EXACT_SINGLE_TRIGGER',
@@ -99,12 +130,20 @@ export class ExecutionSimulator {
       };
     }
 
-    // TP Hit
-    const exitPrice = this.calculateExitFillPrice(position.tp, position.type);
+    // Single trigger TP Hit
+    const rawExitPrice = position.tp;
+    const exitFillPrice = this.calculateExitFillPrice(rawExitPrice, side);
+    const exitSlippagePct = rawExitPrice > 0 ? Number((Math.abs(exitFillPrice - rawExitPrice) / rawExitPrice * 100).toFixed(4)) : 0;
+    const exitSlippageAmount = Number((Math.abs(exitFillPrice - rawExitPrice) * qty).toFixed(2));
+
     return {
       triggered: true,
       reason: 'Take Profit Target Hit 🎯',
-      exitPrice,
+      rawExitPrice,
+      exitPrice: exitFillPrice,
+      exitFillPrice,
+      exitSlippagePct,
+      exitSlippageAmount,
       isGapThrough: false,
       isAmbiguousIntrabarExit: false,
       intrabarResolution: 'EXACT_SINGLE_TRIGGER',

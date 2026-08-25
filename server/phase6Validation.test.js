@@ -134,7 +134,7 @@ export async function runAllPhase6ValidationTests() {
     });
   }
 
-  const replayRes = runHistoricalReplay(replayCandles, {
+  const replayRes = await runHistoricalReplay(replayCandles, {
     symbol: 'RELIANCE',
     strategyId: 'BOLLINGER_BREAKOUT',
     initialCapital: 100000,
@@ -151,7 +151,7 @@ export async function runAllPhase6ValidationTests() {
 
   // 7. ADDITIONAL 20 AUTOMATED COVERAGE TESTS
   console.log('\n--- Step 7: System Safety, Accounting & Risk Controls ---');
-  assert(portfolio.totalEquity === portfolio.availableCapital + portfolio.unrealizedPnL, 'Total Equity Accounting Formula holds (Available + Unrealized PnL)');
+  assert(portfolio.totalEquity === Number((portfolio.availableCapital + (portfolio.reservedCapital || 0) + portfolio.unrealizedPnL).toFixed(2)), 'Total Equity Accounting Formula holds (Available + Reserved + Unrealized PnL)');
   assert(portfolio.openPositionsCount <= 5, 'Max Open Positions Limit enforced');
   assert(multiSession.processedCandlesSet.size > 0, 'Processed Candles Set tracking active');
 

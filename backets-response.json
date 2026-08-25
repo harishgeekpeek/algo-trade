@@ -1,0 +1,176 @@
+{
+    "success": true,
+    "backtests": [
+        {
+            "_id": "6a8d3b1f3bf510151a6796bb",
+            "backtestId": "BKT-1787640607763",
+            "symbol": "RELIANCE",
+            "timeframe": "1m",
+            "startDate": "2026-08-24",
+            "endDate": "2026-08-25",
+            "strategy": "MULTI_CONFLUENCE",
+            "dataQuality": {
+                "totalRaw": 547,
+                "validCandles": 547,
+                "duplicatesCount": 0,
+                "invalidCandlesCount": 0,
+                "missingCandlesCount": 0,
+                "tradingDaysCount": 2
+            },
+            "summaryMetrics": {
+                "initialCapital": 100000,
+                "finalCapital": 100007.59,
+                "netPnl": 7.59,
+                "returnPct": 0.01,
+                "totalTrades": 2,
+                "winningTrades": 1,
+                "losingTrades": 1,
+                "winRatePct": 50,
+                "avgWin": 7.59,
+                "avgLoss": 27.98,
+                "profitFactor": 0.27,
+                "expectancy": -10.2,
+                "maxDrawdownPct": 0,
+                "avgDrawdownPct": 0,
+                "maxConsecutiveWins": 1,
+                "maxConsecutiveLosses": 1,
+                "avgHoldingSec": 13983,
+                "sharpeRatio": -9.1,
+                "sortinoRatio": -5.78,
+                "benchmarkReturnPct": -0.77,
+                "buyPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                },
+                "sellPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                }
+            },
+            "executionTimeMs": 516,
+            "createdAt": "2026-08-25T06:50:07.764Z"
+        },
+        {
+            "_id": "6a8c2cc73bf510151a679695",
+            "backtestId": "BKT-1787571399424",
+            "symbol": "RELIANCE",
+            "timeframe": "1m",
+            "startDate": "2026-08-21",
+            "endDate": "2026-08-24",
+            "strategy": "MULTI_CONFLUENCE",
+            "dataQuality": {
+                "totalRaw": 722,
+                "validCandles": 722,
+                "duplicatesCount": 0,
+                "invalidCandlesCount": 0,
+                "missingCandlesCount": 0,
+                "tradingDaysCount": 2
+            },
+            "summaryMetrics": {
+                "initialCapital": 100000,
+                "finalCapital": 99823.26,
+                "netPnl": -176.74,
+                "returnPct": -0.18,
+                "totalTrades": 3,
+                "winningTrades": 0,
+                "losingTrades": 3,
+                "winRatePct": 0,
+                "avgWin": 0,
+                "avgLoss": 58.91,
+                "profitFactor": 0,
+                "expectancy": -58.91,
+                "maxDrawdownPct": 0.18,
+                "avgDrawdownPct": 0.07,
+                "maxConsecutiveWins": 0,
+                "maxConsecutiveLosses": 3,
+                "avgHoldingSec": 12920,
+                "sharpeRatio": -94.98,
+                "sortinoRatio": -15.66,
+                "benchmarkReturnPct": -0.06,
+                "buyPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                },
+                "sellPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                }
+            },
+            "executionTimeMs": 517,
+            "createdAt": "2026-08-24T11:36:39.425Z"
+        },
+        {
+            "_id": "6a8c29003bf510151a679694",
+            "backtestId": "BKT-1787570432164",
+            "symbol": "RELIANCE",
+            "timeframe": "1m",
+            "startDate": "2026-08-21",
+            "endDate": "2026-08-24",
+            "strategy": "MULTI_CONFLUENCE",
+            "dataQuality": {
+                "totalRaw": 722,
+                "validCandles": 722,
+                "duplicatesCount": 0,
+                "invalidCandlesCount": 0,
+                "missingCandlesCount": 0,
+                "tradingDaysCount": 2
+            },
+            "summaryMetrics": {
+                "initialCapital": 100000,
+                "finalCapital": 99823.26,
+                "netPnl": -176.74,
+                "returnPct": -0.18,
+                "totalTrades": 3,
+                "winningTrades": 0,
+                "losingTrades": 3,
+                "winRatePct": 0,
+                "avgWin": 0,
+                "avgLoss": 58.91,
+                "profitFactor": 0,
+                "expectancy": -58.91,
+                "maxDrawdownPct": 0.18,
+                "avgDrawdownPct": 0.07,
+                "maxConsecutiveWins": 0,
+                "maxConsecutiveLosses": 3,
+                "avgHoldingSec": 12920,
+                "sharpeRatio": -94.98,
+                "sortinoRatio": -15.66,
+                "benchmarkReturnPct": -0.06,
+                "buyPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                },
+                "sellPerformance": {
+                    "count": 0,
+                    "winningTrades": 0,
+                    "losingTrades": 0,
+                    "winRatePct": 0,
+                    "netPnl": 0,
+                    "profitFactor": 0
+                }
+            },
+            "executionTimeMs": 502,
+            "createdAt": "2026-08-24T11:20:32.166Z"
+        }
+    ]
+}

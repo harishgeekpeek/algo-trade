@@ -35,16 +35,16 @@ export function runAllBacktesterUnitTests() {
 
   // TEST 1: Data Normalization & Quality Statistics
   const mockCandles = [
-    { time: 1000, open: 100, high: 105, low: 95, close: 102, volume: 10 },
-    { time: 1000, open: 100, high: 105, low: 95, close: 102, volume: 10 }, // Duplicate
-    { time: 1060, open: 102, high: 108, low: 100, close: 106, volume: 12 },
+    { time: 1786600000, open: 100, high: 105, low: 95, close: 102, volume: 10 },
+    { time: 1786600000, open: 100, high: 105, low: 95, close: 102, volume: 10 }, // Duplicate
+    { time: 1786600060, open: 102, high: 108, low: 100, close: 106, volume: 12 },
   ];
   const dataValRes = validateAndNormalizeCandles(mockCandles);
   assert(dataValRes.stats.duplicatesCount === 1, 'Data Validator detects duplicates correctly');
   assert(dataValRes.candles.length === 2, 'Data Validator removes duplicate candles');
 
   // TEST 2: Transaction Cost Engine Presets (Indian Equity MIS)
-  const costRes = calculateTransactionCosts(100000, true, { preset: 'INDIAN_EQUITY_MIS' });
+  const costRes = calculateTransactionCosts(100000, true, { preset: 'INDIAN_EQUITY_MIS_V1' });
   assert(costRes.totalCost > 0, 'Transaction Cost Engine calculates Indian regulatory fees & taxes');
   assert(costRes.breakdown.stt > 0, 'STT tax applied on sell side for intraday');
 

@@ -14,6 +14,9 @@ import PaperObservationDashboard from './components/PaperObservationDashboard';
 import PaperValidationCenterDashboard from './components/PaperValidationCenterDashboard';
 import EducationalGuide from './components/EducationalGuide';
 import AccountLedgerModal from './components/AccountLedgerModal';
+import AuthModal from './components/AuthModal';
+import LoginScreen from './components/LoginScreen';
+import { AuthProvider, useAuth } from './context/AuthContext';
 
 import { fetchHistoricalCandles, subscribeLiveKline, fetchLiveTicker } from './services/marketData';
 import { evaluateStrategy } from './services/strategyEngine';
@@ -24,10 +27,17 @@ import {
   resetAccountMongoDB,
   DEFAULT_ACCOUNT
 } from './services/accountService';
-import { PaperTradingSession } from './services/paper/paperEngine';
+import {
+  createPaperSessionAPI,
+  fetchPaperSessionsAPI,
+  fetchPaperSessionStateAPI,
+  sendPaperSessionActionAPI,
+  fetchAuthoritativeSignalAPI,
+} from './services/paperApiService';
 import { calculatePositionSize } from './services/backtesting/positionSizer';
 
-export default function App() {
+function TradingDashboard() {
+  const { user, isAuthenticated, logout } = useAuth();
   const [selectedAsset, setSelectedAsset] = useState('RELIANCE');
   const [selectedTimeframe, setSelectedTimeframe] = useState('1m');
   const [candles, setCandles] = useState([]);
@@ -53,6 +63,7 @@ export default function App() {
   const [isMongoConnected, setIsMongoConnected] = useState(false);
 
   const [autoBotEnabled, setAutoBotEnabled] = useState(false);
+  const [activeServerSessionId, setActiveServerSessionId] = useState(null);
 
   // Modals & Dashboard Views
   const [isBacktestOpen, setIsBacktestOpen] = useState(false);
@@ -65,15 +76,154 @@ export default function App() {
   const [isPaperCenterOpen, setIsPaperCenterOpen] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
-  // Synchronous Execution Guard & Active Assets Set (Prevents Duplicate Order Placement)
+  // References for monotonic chronological order and execution guards
+  const lastProcessedCandleTimeRef = useRef(0);
+  const lastEvaluatedCandleTimeRef = useRef(0);
   const isExecutingRef = useRef(false);
+  const lastStateSignalMapRef = useRef(new Map());
   const activeAssetsRef = useRef(new Set());
-  const exitCooldownMapRef = useRef(new Map()); // symbolKey -> { exitTimestamp, exitCandleTime, exitType, exitReason }
-  const lastStateSignalMapRef = useRef(new Map()); // symbolKey -> lastEvaluatedSignal
-  const paperSessionRef = useRef(null); // Unified Hardened PaperTradingSession Instance
-  const lastProcessedCandleTimeRef = useRef(0); // Strictly tracks processed completed candles
-  const lastEvaluatedCandleTimeRef = useRef(0); // Strictly tracks candle-close strategy evaluations
+  const exitCooldownMapRef = useRef(new Map());
+
+  // 🔄 HYDRATE BOT RUNNING STATE DIRECTLY FROM MONGODB SERVER SESSION
+  useEffect(() => {
+    let isMounted = true;
+    async function hydrateServerBotStatus() {
+      try {
+        const sessList = await fetchPaperSessionsAPI();
+        if (isMounted && sessList && Array.isArray(sessList.sessions)) {
+          const matchingSession = sessList.sessions.find(
+            (s) => s.strategy === selectedStrategy &&
+                   s.timeframe === selectedTimeframe &&
+                   Array.isArray(s.symbols) &&
+                   s.symbols.includes(selectedAsset.toUpperCase())
+          );
+          if (matchingSession) {
+            setActiveServerSessionId(matchingSession.sessionId);
+            const isRunning = matchingSession.status === 'RUNNING';
+            setAutoBotEnabled(isRunning);
+          } else {
+            setAutoBotEnabled(false);
+            setActiveServerSessionId(null);
+          }
+        }
+      } catch (err) {
+        // Graceful fallback
+      }
+    }
+    if (isAuthenticated) {
+      hydrateServerBotStatus();
+    }
+    return () => { isMounted = false; };
+  }, [isAuthenticated, user, selectedAsset, selectedTimeframe, selectedStrategy]);
+
+  // 🤖 SERVER-PERSISTENT BOT AUTO TOGGLE HANDLER
+  const handleToggleAutoBot = async (enable) => {
+    setAutoBotEnabled(enable);
+    try {
+      if (enable) {
+        // Query existing server session for this user, symbol & timeframe
+        const sessList = await fetchPaperSessionsAPI();
+        let targetSession = sessList?.sessions?.find(
+          (s) => s.strategy === selectedStrategy &&
+                 s.timeframe === selectedTimeframe &&
+                 Array.isArray(s.symbols) &&
+                 s.symbols.includes(selectedAsset.toUpperCase())
+        );
+
+        let sessionId = targetSession ? targetSession.sessionId : null;
+        if (!sessionId) {
+          const createRes = await createPaperSessionAPI({
+            symbols: [selectedAsset.toUpperCase()],
+            timeframe: selectedTimeframe,
+            strategy: selectedStrategy,
+            initialCapital: account.tokenBalance || 100000,
+          });
+          if (createRes && createRes.success) {
+            sessionId = createRes.sessionId;
+          }
+        }
+
+        if (sessionId) {
+          setActiveServerSessionId(sessionId);
+          await sendPaperSessionActionAPI(sessionId, 'START');
+          const stateRes = await fetchPaperSessionStateAPI(sessionId);
+          if (stateRes && stateRes.portfolio) {
+            const accRes = await fetchMongoDBAccount();
+            if (accRes && accRes.account) setAccount(accRes.account);
+          }
+        }
+      } else {
+        if (activeServerSessionId) {
+          await sendPaperSessionActionAPI(activeServerSessionId, 'PAUSE');
+        }
+      }
+    } catch (err) {
+      console.error('Error toggling server paper trading bot:', err);
+    }
+  };
+
+  // Synchronize server paper session state with UI when BOT AUTO is active
+  useEffect(() => {
+    if (!autoBotEnabled || !activeServerSessionId) return;
+
+    const syncServerSession = async () => {
+      try {
+        const stateRes = await fetchPaperSessionStateAPI(activeServerSessionId);
+        if (stateRes && stateRes.portfolio) {
+          const accRes = await fetchMongoDBAccount();
+          if (accRes && accRes.account) setAccount(accRes.account);
+
+          if (Array.isArray(stateRes.portfolio.signalsAuditLog) && stateRes.portfolio.signalsAuditLog.length > 0) {
+            const latestAudit = stateRes.portfolio.signalsAuditLog[stateRes.portfolio.signalsAuditLog.length - 1];
+            if (latestAudit && latestAudit.signal) {
+              setAnalysis((prev) => ({
+                ...prev,
+                signal: latestAudit.signal,
+                confidence: latestAudit.score || latestAudit.confidence || prev.confidence,
+                reason: latestAudit.reason || prev.reason,
+                indicators: latestAudit.indicators || prev.indicators,
+              }));
+            }
+          }
+        }
+      } catch (err) {
+        // Non-blocking sync error
+      }
+    };
+
+    syncServerSession();
+    const interval = setInterval(syncServerSession, 3000);
+    return () => clearInterval(interval);
+  }, [autoBotEnabled, activeServerSessionId]);
+
+  // Fetch single authoritative strategy signal from server for UI display
+  useEffect(() => {
+    if (!candles || candles.length < 25) return;
+
+    const completedCandles = candles.length > 1 ? candles.slice(0, -1) : candles;
+    const latestClosedCandle = completedCandles[completedCandles.length - 1];
+    if (!latestClosedCandle) return;
+
+    const isNewCompletedCandle = latestClosedCandle.time > lastEvaluatedCandleTimeRef.current;
+    if (isNewCompletedCandle) {
+      lastEvaluatedCandleTimeRef.current = latestClosedCandle.time;
+
+      // Query single authoritative server signal endpoint
+      fetchAuthoritativeSignalAPI(selectedAsset, selectedTimeframe, selectedStrategy).then((res) => {
+        if (res && res.success && res.evaluation) {
+          setAnalysis(res.evaluation);
+          const symbolKey = selectedAsset.toUpperCase();
+          lastStateSignalMapRef.current.set(symbolKey, res.evaluation.signal);
+        } else {
+          // Fallback to local evaluation if server endpoint is temporarily unavailable
+          const evalResult = evaluateStrategy(completedCandles, selectedStrategy);
+          setAnalysis(evalResult);
+        }
+      });
+    }
+  }, [candles, selectedStrategy, selectedAsset, selectedTimeframe]);
 
   // Keep activeAssetsRef synchronized with account.positions
   useEffect(() => {
@@ -83,17 +233,23 @@ export default function App() {
     }
   }, [account.positions]);
 
-  // Load MongoDB Account State on Mount
-  useEffect(() => {
-    async function initAccount() {
-      const res = await fetchMongoDBAccount();
-      if (res && res.account) {
-        setAccount(res.account);
-        setIsMongoConnected(res.success);
-      }
+  // Load MongoDB Account State on Mount or when authenticated user changes
+  const syncUserAccount = async () => {
+    const res = await fetchMongoDBAccount();
+    if (res && res.account) {
+      setAccount(res.account);
+      setIsMongoConnected(res.success);
     }
-    initAccount();
-  }, []);
+    // Reset active in-memory paper session for user isolation
+    activeAssetsRef.current = new Set();
+    exitCooldownMapRef.current = new Map();
+    lastProcessedCandleTimeRef.current = 0;
+    lastEvaluatedCandleTimeRef.current = 0;
+  };
+
+  useEffect(() => {
+    syncUserAccount();
+  }, [user]);
 
   // Load Historical Candles on Asset / Timeframe change
   useEffect(() => {
@@ -222,88 +378,6 @@ export default function App() {
     const interval = setInterval(monitorAllPositions, 2000);
     return () => clearInterval(interval);
   }, [account.positions, selectedAsset, currentPrice, candles]);
-
-  // 🤖 ROBUST SINGLE STOCK ALGO BOT ENGINE (ROUTED 100% THROUGH HARDENED PaperTradingSession ENGINE)
-  // Strictly evaluates ONCE at Candle Close (Idempotent per completed candle)
-  useEffect(() => {
-    if (!candles || candles.length < 25) return;
-
-    // Evaluate strategy on closed completed candles to avoid intra-candle repainting
-    const completedCandles = candles.length > 1 ? candles.slice(0, -1) : candles;
-    const latestClosedCandle = completedCandles[completedCandles.length - 1];
-    if (!latestClosedCandle) return;
-
-    // Idempotent Candle-Close Guard: Evaluate strategy strictly ONCE per completed candle
-    const isNewCompletedCandle = latestClosedCandle.time > lastEvaluatedCandleTimeRef.current;
-    if (isNewCompletedCandle) {
-      lastEvaluatedCandleTimeRef.current = latestClosedCandle.time;
-      const evalResult = evaluateStrategy(completedCandles, selectedStrategy);
-      setAnalysis(evalResult);
-
-      const symbolKey = selectedAsset.toUpperCase();
-      const currentSignal = evalResult.signal;
-      lastStateSignalMapRef.current.set(symbolKey, currentSignal);
-    }
-
-    if (autoBotEnabled) {
-      if (!paperSessionRef.current) {
-        paperSessionRef.current = new PaperTradingSession({
-          sessionId: `BOT-${selectedAsset}`,
-          userId: account.accountId || 'ACT-492104',
-          symbols: [selectedAsset],
-          timeframe: selectedTimeframe,
-          strategy: selectedStrategy,
-          initialCapital: account.tokenBalance || 100000,
-          availableCapital: account.tokenBalance || 100000,
-          costPreset: 'INDIAN_EQUITY_MIS_V1',
-          executionModel: 'NEXT_CANDLE_OPEN',
-          slippagePct: 0.05,
-          onPositionOpened: async (position) => {
-            await openPositionMongoDB({
-              positionId: position.id,
-              asset: position.asset,
-              type: position.type,
-              entryPrice: position.entryPrice,
-              amount: position.quantity,
-              sl: position.sl,
-              tp: position.tp,
-              isBot: true,
-              timestamp: position.entryTimestamp,
-            });
-            const accRes = await fetchMongoDBAccount();
-            if (accRes && accRes.account) setAccount(accRes.account);
-          },
-          onPositionClosed: async (trade) => {
-            if (trade.netPnl > 0) {
-              try { confetti({ particleCount: 50, spread: 60, origin: { y: 0.8 } }); } catch (e) { }
-            }
-            await closePositionMongoDB(trade.id, trade.exitPrice, trade.exitReason);
-            const accRes = await fetchMongoDBAccount();
-            if (accRes && accRes.account) setAccount(accRes.account);
-          },
-        });
-        paperSessionRef.current.startSession();
-      } else {
-        paperSessionRef.current.symbols = [selectedAsset];
-        paperSessionRef.current.strategy = selectedStrategy;
-        paperSessionRef.current.timeframe = selectedTimeframe;
-        paperSessionRef.current.startSession();
-      }
-
-      // Process strictly closed completed candles through the PaperTradingSession state machine (Once per candle)
-      if (!isExecutingRef.current && latestClosedCandle.time > lastProcessedCandleTimeRef.current) {
-        lastProcessedCandleTimeRef.current = latestClosedCandle.time;
-        isExecutingRef.current = true;
-        (async () => {
-          await paperSessionRef.current.processCandle(latestClosedCandle);
-        })().finally(() => {
-          isExecutingRef.current = false;
-        });
-      }
-    } else if (paperSessionRef.current) {
-      paperSessionRef.current.pauseSession();
-    }
-  }, [candles, selectedStrategy, autoBotEnabled, selectedAsset, selectedTimeframe]);
 
   // Manual Trade Execution in MongoDB
   const handleExecuteManualTrade = async (type, sizePct, slPct, tpPct) => {
@@ -446,9 +520,10 @@ export default function App() {
         onOpenPaperCenter={() => setIsPaperCenterOpen(true)}
         onOpenGuide={() => setIsGuideOpen(true)}
         onOpenAccountModal={() => setIsAccountModalOpen(true)}
+        onOpenAuthModal={() => setIsAuthModalOpen(true)}
         onResetWallet={handleResetWallet}
         autoBotEnabled={autoBotEnabled}
-        setAutoBotEnabled={setAutoBotEnabled}
+        setAutoBotEnabled={handleToggleAutoBot}
         account={account}
       />
 
@@ -533,6 +608,39 @@ export default function App() {
         account={account}
         setAccount={setAccount}
       />
+
+      <AuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        onAuthSuccess={syncUserAccount}
+      />
     </div>
+  );
+}
+
+function AppContent() {
+  const { user, isAuthenticated, isLoading } = useAuth();
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-[#070a12] flex flex-col items-center justify-center text-white space-y-4">
+        <div className="w-10 h-10 border-4 border-orange-500 border-t-transparent rounded-full animate-spin"></div>
+        <p className="text-xs font-mono text-gray-400">Loading Trading Terminal Session...</p>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated || !user) {
+    return <LoginScreen />;
+  }
+
+  return <TradingDashboard />;
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppContent />
+    </AuthProvider>
   );
 }

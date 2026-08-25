@@ -24,7 +24,7 @@ export function runStandardizedExperiment(candles = [], config = {}) {
     riskPerTradePct = 1.0,
     stopLossPct = 0.8,
     takeProfitPct = 2.0,
-    costPreset = 'INDIAN_EQUITY_MIS',
+    costPreset = 'INDIAN_EQUITY_MIS_V1',
     slippagePct = 0.05,
     maxOpenPositions = 5,
     maxTradesPerDay = 10,
@@ -51,7 +51,8 @@ export function runStandardizedExperiment(candles = [], config = {}) {
       maxOpenPositions,
       maxTradesPerDay,
       maxDailyLossAmount: dailyLossLimitAmount,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (runRes.success) {

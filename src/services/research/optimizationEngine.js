@@ -132,7 +132,8 @@ export function runOptimizationGridSearch(candles = [], config = {}) {
       strategyParams: params,
       stopLossPct: params.stopLossPct || baseConfig.stopLossPct || 0.8,
       takeProfitPct: params.takeProfitPct || baseConfig.takeProfitPct || 2.0,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     };
 
     const res = runEventBacktest(datasetSplits.train, runConfig);
@@ -176,7 +177,7 @@ export function runOptimizationGridSearch(candles = [], config = {}) {
     },
     topTrainingCombos: trainResults.slice(0, 10),
     bestTrainCombo,
-    validationResult: valResult ? { summary: valResult.summary, tradesCount: valResult.trades.length } : null,
-    outOfSampleResult: oosResult ? { summary: oosResult.summary, tradesCount: oosResult.trades.length } : null,
+    validationResult: valResult && valResult.trades ? { summary: valResult.summary, tradesCount: valResult.trades.length } : null,
+    outOfSampleResult: oosResult && oosResult.trades ? { summary: oosResult.summary, tradesCount: oosResult.trades.length } : null,
   };
 }

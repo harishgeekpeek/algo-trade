@@ -65,12 +65,12 @@ export function evaluateValidationGates(paperMetrics = {}, backtestBaseline = {}
     : maxDrawdownPct <= 10.0 ? 'PASS' : 'FAIL';
 
   // Gate 6: Paper performance reasonably consistent with backtest (PF >= 70% of Backtest PF)
-  const gate6 = (tradesObserved < 50 || profitFactor === undefined || backtestPF === undefined)
+  const gate6 = (tradesObserved < 50 || profitFactor === undefined || profitFactor === null || backtestPF === undefined || backtestPF === null)
     ? 'INSUFFICIENT DATA'
     : profitFactor >= backtestPF * 0.7 ? 'PASS' : 'FAIL';
 
   // Gate 7: No severe rolling performance degradation
-  const gate7 = (tradesObserved < 30 || profitFactor === undefined)
+  const gate7 = (tradesObserved < 30 || profitFactor === undefined || profitFactor === null)
     ? 'INSUFFICIENT DATA'
     : profitFactor >= 1.0 ? 'PASS' : 'FAIL';
 

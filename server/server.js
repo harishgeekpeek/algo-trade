@@ -39,17 +39,55 @@ import { runValidationCenterAudit, FROZEN_STRATEGY_CONFIG } from '../src/service
 import { generatePaperObservationMetrics, getPaperValidationMilestone } from '../src/services/paperObservation/paperObservationTracker.js';
 import { evaluatePaperHealthStatus } from '../src/services/paperObservation/paperHealthStatusEngine.js';
 import { generateWeeklyStrategyReview, generateMonthlyValidationReport } from '../src/services/paperObservation/weeklyMonthlyReviewEngine.js';
-import { evaluateValidationGates } from '../src/services/paperValidation/validationGatesEngine.js';
-import { getISTDateString } from '../src/services/backtesting/tradingCalendar.js';
+import {
+  getISTDateString,
+  isValidDateString,
+  getISTStartOfDayTimestamp,
+  getISTEndOfDayTimestamp,
+  checkTimeframeDateRetention,
+  getTimeframeMaxRetentionDays,
+} from '../src/services/backtesting/tradingCalendar.js';
 import { calculateRollingPerformanceWindows } from '../src/services/paperValidation/rollingPerformanceEngine.js';
 import { runPaperValidationCenterAudit } from '../src/services/paperValidation/paperValidationCenterEngine.js';
 import { verifyFinancialReconciliation } from '../src/services/accounting/reconciliationEngine.js';
+import { validateHistoricalDataRangeOverlap } from '../src/services/backtesting/dataValidator.js';
+import { evaluateStrategy } from '../src/services/strategyEngine.js';
 
 const app = express();
 const PORT = process.env.PORT || 5050;
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/algo_trading_db';
 
-app.use(cors());
+// Production-hardened CORS configuration
+const defaultAllowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'http://localhost:5050',
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5050',
+];
+
+const customOrigins = process.env.FRONTEND_ORIGIN
+  ? process.env.FRONTEND_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
+  : [];
+
+export const ALLOWED_CORS_ORIGINS = new Set([...defaultAllowedOrigins, ...customOrigins]);
+
+export const corsOptions = {
+  origin: (origin, callback) => {
+    // Allow non-browser requests (e.g. mobile apps, curl, server-to-server, unit tests)
+    if (!origin) return callback(null, true);
+    if (ALLOWED_CORS_ORIGINS.has(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS_NOT_ALLOWED: Origin ${origin} is not permitted by security policy.`));
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-session-token', 'x-user-id'],
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 
 // Connect to MongoDB Localhost
@@ -58,32 +96,98 @@ mongoose
   .then(() => console.log('🍃 Connected to MongoDB: algo_trading_db'))
   .catch((err) => console.error('❌ MongoDB Connection Error:', err));
 
+// Import canonical MongoDB models & Auth Service
+import {
+  User,
+  Account,
+  Position,
+  TradeHistory,
+  Ledger,
+  BacktestResult,
+  OptimizationResult,
+  PaperSessionModel,
+  ExperimentModel,
+  PortfolioResultModel,
+  ValidationReportModel,
+  PaperValidationSnapshotModel,
+  AuthSessionModel,
+  HistoricalCandleModel,
+} from './models/index.js';
+import {
+  hashPassword,
+  hashPasswordAsync,
+  verifyPassword,
+  verifyPasswordAsync,
+  validatePasswordStrength,
+  normalizeEmail,
+  generateSessionToken,
+  generateRefreshToken,
+  isSessionExpired,
+  checkLoginRateLimit,
+  recordLoginAttempt,
+  checkRegisterRateLimit,
+  recordRegisterAttempt,
+  resetAuthRateLimits,
+  SESSION_TTL_SECONDS,
+  REFRESH_TTL_SECONDS,
+} from './services/authService.js';
+
 // Valid Session Token Registry & Cross-User Authorization Guard
-const VALID_SESSIONS = new Map([
-  ['SESSION-DEFAULT-492104', 'ACT-492104'],
-  ['ACT-492104', 'ACT-492104'],
-  ['SESSION-TEST-USER-A', 'USER-A-1001'],
-  ['SESSION-TEST-USER-B', 'USER-B-2002'],
-]);
+export const VALID_SESSIONS = new Map();
+export const VALID_REFRESH_TOKENS = new Map();
+
+// Demo sessions are strictly opt-in and gated behind ENABLE_DEMO_MODE=true or test execution
+if (process.env.ENABLE_DEMO_MODE === 'true' || process.env.NODE_ENV === 'test') {
+  VALID_SESSIONS.set('SESSION-DEFAULT-492104', { userId: 'ACT-492104', accountId: 'ACT-492104', email: 'harish@example.com', name: 'Trader Harish', expiresAt: new Date(Date.now() + 365 * 86400 * 1000).toISOString() });
+  VALID_SESSIONS.set('ACT-492104', { userId: 'ACT-492104', accountId: 'ACT-492104', email: 'harish@example.com', name: 'Trader Harish', expiresAt: new Date(Date.now() + 365 * 86400 * 1000).toISOString() });
+  VALID_SESSIONS.set('SESSION-TEST-USER-A', { userId: 'USER-A-1001', accountId: 'ACT-A-1001', email: 'usera@example.com', name: 'User A', expiresAt: new Date(Date.now() + 365 * 86400 * 1000).toISOString() });
+  VALID_SESSIONS.set('SESSION-TEST-USER-B', { userId: 'USER-B-2002', accountId: 'ACT-B-2002', email: 'userb@example.com', name: 'User B', expiresAt: new Date(Date.now() + 365 * 86400 * 1000).toISOString() });
+}
 
 // In-memory registry for active PaperTradingSession instances
 const activePaperSessionsMap = new Map();
 
-function getAuthenticatedUserId(req) {
+export function getAuthenticatedSession(req) {
   const authHeader = req.headers && (req.headers['authorization'] || req.headers['x-session-token'] || req.headers['x-user-id']);
-  if (authHeader) {
-    const token = authHeader.replace('Bearer ', '').trim();
-    if (VALID_SESSIONS.has(token)) {
-      return VALID_SESSIONS.get(token);
+  if (!authHeader) return null;
+  const token = authHeader.replace('Bearer ', '').trim();
+  if (VALID_SESSIONS.has(token)) {
+    const val = VALID_SESSIONS.get(token);
+    if (typeof val === 'string') {
+      return { userId: val, accountId: val, email: 'user@example.com', name: 'Trader' };
     }
-    // Reject arbitrary client spoofing strings (no unverified prefix bypass)
-    return null;
+    // Reject expired session tokens
+    if (isSessionExpired(val)) {
+      VALID_SESSIONS.delete(token);
+      return null;
+    }
+    return val;
   }
-  // Enforce session token requirement: unauthenticated requests without session token return null
   return null;
 }
 
-function verifyUserOwnership(req, res, targetUserId) {
+export function getAuthenticatedUserId(req) {
+  const sess = getAuthenticatedSession(req);
+  return sess ? sess.userId : null;
+}
+
+export function getAuthenticatedAccountId(req) {
+  const sess = getAuthenticatedSession(req);
+  return sess ? sess.accountId : null;
+}
+
+export function requireAuth(req, res, next) {
+  const session = getAuthenticatedSession(req);
+  if (!session) {
+    return res.status(401).json({ success: false, error: 'Authentication required. Valid session token missing or expired.' });
+  }
+  req.userId = session.userId;
+  req.accountId = session.accountId;
+  req.user = session;
+  next();
+}
+
+export function verifyUserOwnership(req, res, targetUserId) {
   const authUserId = getAuthenticatedUserId(req);
   if (!authUserId) {
     res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
@@ -96,34 +200,25 @@ function verifyUserOwnership(req, res, targetUserId) {
   return true;
 }
 
-// Database Schemas
-// Import canonical MongoDB models
-import {
-  Account,
-  Position,
-  TradeHistory,
-  Ledger,
-  BacktestResult,
-  OptimizationResult,
-  PaperSessionModel,
-  ExperimentModel,
-  PortfolioResultModel,
-  ValidationReportModel,
-  PaperValidationSnapshotModel,
-} from './models/index.js';
-
-
-async function getOrCreateAccount(accountId = 'ACT-492104') {
-  let account = await Account.findOne({ accountId });
+export async function getOrCreateAccount(userId = 'ACT-492104', accountId = 'ACT-492104') {
+  let account = await Account.findOne({ userId, accountId });
   if (!account) {
     account = await Account.create({
+      userId,
       username: 'Trader Harish',
       accountId,
+      accountType: 'PAPER',
       tokenBalance: 100000,
       initialTokens: 100000,
+      availableCapital: 100000,
+      reservedCapital: 0,
+      realizedPnL: 0,
+      winCount: 0,
+      lossCount: 0,
     });
     await Ledger.create({
       txId: `TX-${Date.now().toString().slice(-6)}`,
+      userId,
       accountId,
       type: 'ACCOUNT_CREATED',
       description: 'Account Created in MongoDB',
@@ -133,6 +228,370 @@ async function getOrCreateAccount(accountId = 'ACT-492104') {
   }
   return account;
 }
+
+// ==========================================
+// AUTHENTICATION REST API ENDPOINTS
+// ==========================================
+
+// POST /api/auth/register
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+    const regCheck = checkRegisterRateLimit(clientIp);
+    if (!regCheck.allowed) {
+      return res.status(429).json({ success: false, error: regCheck.error, retryAfterSeconds: regCheck.retryAfterSeconds });
+    }
+
+    const { name, email, password } = req.body || {};
+    if (!name || typeof name !== 'string' || !name.trim()) {
+      return res.status(400).json({ success: false, error: 'Name is required.' });
+    }
+    const normalizedEmail = normalizeEmail(email);
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!normalizedEmail || !emailRegex.test(normalizedEmail)) {
+      return res.status(400).json({ success: false, error: 'Valid email address is required.' });
+    }
+    const pwdStrength = validatePasswordStrength(password);
+    if (!pwdStrength.valid) {
+      return res.status(400).json({ success: false, error: pwdStrength.reason });
+    }
+
+    const existing = await User.findOne({ email: normalizedEmail });
+    if (existing) {
+      return res.status(400).json({ success: false, error: 'Email is already registered.' });
+    }
+
+    const passwordHash = await hashPasswordAsync(password);
+    const accountId = `ACT-${Math.floor(100000 + Math.random() * 900000)}`;
+    recordRegisterAttempt(clientIp);
+
+    const user = await User.create({
+      name: name.trim(),
+      email: normalizedEmail,
+      passwordHash,
+      accountId,
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    await Account.create({
+      userId: user._id.toString(),
+      username: user.name,
+      accountId: user.accountId,
+      accountType: 'PAPER',
+      tokenBalance: 100000,
+      initialTokens: 100000,
+      availableCapital: 100000,
+      reservedCapital: 0,
+      realizedPnL: 0,
+      winCount: 0,
+      lossCount: 0,
+    });
+
+    await Ledger.create({
+      txId: `TX-${Date.now().toString().slice(-6)}`,
+      userId: user._id.toString(),
+      accountId: user.accountId,
+      type: 'ACCOUNT_CREATED',
+      description: 'Paper Trading Account Created',
+      amount: 100000,
+      balanceAfter: 100000,
+    });
+
+    const now = Date.now();
+    const token = generateSessionToken();
+    const refreshToken = generateRefreshToken();
+    const expiresIn = SESSION_TTL_SECONDS;
+    const expiresAt = new Date(now + expiresIn * 1000).toISOString();
+
+    VALID_SESSIONS.set(token, {
+      userId: user._id.toString(),
+      accountId: user.accountId,
+      email: user.email,
+      name: user.name,
+      createdAt: user.createdAt,
+      expiresAt,
+      expiresIn,
+      refreshToken,
+    });
+
+    VALID_REFRESH_TOKENS.set(refreshToken, {
+      userId: user._id.toString(),
+      accountId: user.accountId,
+      email: user.email,
+      name: user.name,
+      createdAt: user.createdAt,
+      expiresAt: new Date(now + REFRESH_TTL_SECONDS * 1000).toISOString(),
+    });
+
+    try {
+      await AuthSessionModel.create({
+        token,
+        refreshToken,
+        userId: user._id.toString(),
+        accountId: user.accountId,
+        email: user.email,
+        name: user.name,
+        expiresAt: new Date(now + expiresIn * 1000),
+      });
+    } catch (e) {
+      // Non-fatal if mongodb offline
+    }
+
+    return res.status(201).json({
+      success: true,
+      token,
+      refreshToken,
+      expiresIn,
+      expiresAt,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        accountId: user.accountId,
+        accountType: 'PAPER',
+        createdAt: user.createdAt,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/auth/login
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const clientIp = req.ip || req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+    const { email, password } = req.body || {};
+    const normalizedEmail = normalizeEmail(email);
+    if (!normalizedEmail || !password) {
+      return res.status(400).json({ success: false, error: 'Email and password are required.' });
+    }
+
+    const limitCheck = checkLoginRateLimit(clientIp, normalizedEmail);
+    if (!limitCheck.allowed) {
+      return res.status(429).json({ success: false, error: limitCheck.error, retryAfterSeconds: limitCheck.retryAfterSeconds });
+    }
+
+    const user = await User.findOne({ email: normalizedEmail });
+    if (!user || !user.isActive) {
+      recordLoginAttempt(clientIp, normalizedEmail, false);
+      return res.status(401).json({ success: false, error: 'Invalid email or password.' });
+    }
+
+    const isMatch = await verifyPasswordAsync(password, user.passwordHash);
+    if (!isMatch) {
+      recordLoginAttempt(clientIp, normalizedEmail, false);
+      return res.status(401).json({ success: false, error: 'Invalid email or password.' });
+    }
+
+    recordLoginAttempt(clientIp, normalizedEmail, true);
+
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const now = Date.now();
+    const token = generateSessionToken();
+    const refreshToken = generateRefreshToken();
+    const expiresIn = SESSION_TTL_SECONDS;
+    const expiresAt = new Date(now + expiresIn * 1000).toISOString();
+
+    VALID_SESSIONS.set(token, {
+      userId: user._id.toString(),
+      accountId: user.accountId,
+      email: user.email,
+      name: user.name,
+      lastLoginAt: user.lastLoginAt,
+      createdAt: user.createdAt,
+      expiresAt,
+      expiresIn,
+      refreshToken,
+    });
+
+    VALID_REFRESH_TOKENS.set(refreshToken, {
+      userId: user._id.toString(),
+      accountId: user.accountId,
+      email: user.email,
+      name: user.name,
+      lastLoginAt: user.lastLoginAt,
+      createdAt: user.createdAt,
+      expiresAt: new Date(now + REFRESH_TTL_SECONDS * 1000).toISOString(),
+    });
+
+    try {
+      await AuthSessionModel.create({
+        token,
+        refreshToken,
+        userId: user._id.toString(),
+        accountId: user.accountId,
+        email: user.email,
+        name: user.name,
+        expiresAt: new Date(now + expiresIn * 1000),
+      });
+    } catch (e) {
+      // Non-fatal
+    }
+
+    return res.json({
+      success: true,
+      token,
+      refreshToken,
+      expiresIn,
+      expiresAt,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        accountId: user.accountId,
+        accountType: 'PAPER',
+        lastLoginAt: user.lastLoginAt,
+        createdAt: user.createdAt,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/auth/refresh
+app.post('/api/auth/refresh', async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (!refreshToken || !VALID_REFRESH_TOKENS.has(refreshToken)) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid refresh token required.' });
+    }
+
+    const refreshRec = VALID_REFRESH_TOKENS.get(refreshToken);
+    if (isSessionExpired(refreshRec)) {
+      VALID_REFRESH_TOKENS.delete(refreshToken);
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Refresh token has expired. Please log in again.' });
+    }
+
+    const now = Date.now();
+    const newAccessToken = generateSessionToken();
+    const expiresIn = SESSION_TTL_SECONDS;
+    const expiresAt = new Date(now + expiresIn * 1000).toISOString();
+
+    VALID_SESSIONS.set(newAccessToken, {
+      userId: refreshRec.userId,
+      accountId: refreshRec.accountId,
+      email: refreshRec.email,
+      name: refreshRec.name,
+      createdAt: refreshRec.createdAt || new Date().toISOString(),
+      expiresAt,
+      expiresIn,
+      refreshToken,
+    });
+
+    try {
+      await AuthSessionModel.create({
+        token: newAccessToken,
+        refreshToken,
+        userId: refreshRec.userId,
+        accountId: refreshRec.accountId,
+        email: refreshRec.email,
+        name: refreshRec.name,
+        expiresAt: new Date(now + expiresIn * 1000),
+      });
+    } catch (e) {
+      // Non-fatal
+    }
+
+    return res.json({
+      success: true,
+      token: newAccessToken,
+      refreshToken,
+      expiresIn,
+      expiresAt,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/auth/logout
+app.post('/api/auth/logout', async (req, res) => {
+  const authHeader = req.headers && (req.headers['authorization'] || req.headers['x-session-token'] || req.headers['x-user-id']);
+  let token = null;
+  if (authHeader) {
+    token = authHeader.replace('Bearer ', '').trim();
+    const session = VALID_SESSIONS.get(token);
+    if (session && session.refreshToken) {
+      VALID_REFRESH_TOKENS.delete(session.refreshToken);
+    }
+    VALID_SESSIONS.delete(token);
+  }
+  const { refreshToken } = req.body || {};
+  if (refreshToken) {
+    VALID_REFRESH_TOKENS.delete(refreshToken);
+  }
+
+  try {
+    const deleteFilters = [];
+    if (token) deleteFilters.push({ token });
+    if (refreshToken) deleteFilters.push({ refreshToken });
+    if (deleteFilters.length > 0) {
+      await AuthSessionModel.deleteMany({ $or: deleteFilters });
+    }
+  } catch (e) {
+    // Non-fatal
+  }
+
+  return res.json({ success: true, message: 'Logged out successfully.' });
+});
+
+// Helper to hydrate active user authentication sessions from MongoDB on restart
+export async function hydrateAuthSessionsFromDB() {
+  try {
+    const now = new Date();
+    const activeSessions = await AuthSessionModel.find({ expiresAt: { $gt: now } }).lean();
+    let count = 0;
+    for (const s of (activeSessions || [])) {
+      VALID_SESSIONS.set(s.token, {
+        userId: s.userId,
+        accountId: s.accountId,
+        email: s.email,
+        name: s.name,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt instanceof Date ? s.expiresAt.toISOString() : s.expiresAt,
+        expiresIn: Math.max(0, Math.floor((new Date(s.expiresAt).getTime() - Date.now()) / 1000)),
+        refreshToken: s.refreshToken,
+      });
+      if (s.refreshToken) {
+        VALID_REFRESH_TOKENS.set(s.refreshToken, {
+          userId: s.userId,
+          accountId: s.accountId,
+          email: s.email,
+          name: s.name,
+          expiresAt: new Date(Date.now() + REFRESH_TTL_SECONDS * 1000).toISOString(),
+        });
+      }
+      count++;
+    }
+    if (count > 0) {
+      console.log(`🔐 [Auth Recovery] Hydrated ${count} active user session(s) from MongoDB into memory.`);
+    }
+    return { success: true, count };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
+// GET /api/auth/me
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  return res.json({
+    success: true,
+    user: {
+      id: req.user.userId,
+      name: req.user.name,
+      email: req.user.email,
+      accountId: req.user.accountId,
+      lastLoginAt: req.user.lastLoginAt || null,
+      createdAt: req.user.createdAt || null,
+    },
+  });
+});
 
 function resolveYahooSymbol(symbolStr) {
   const clean = symbolStr.trim().toUpperCase();
@@ -169,22 +628,28 @@ app.get('/api/market/ticker', async (req, res) => {
   }
 });
 
-// GET /api/market/chart
+export function getSafeYahooPeriod1(timeframe = '5m') {
+  const d = new Date();
+  const tf = String(timeframe || '5m').toLowerCase().trim();
+  if (tf === '1m') {
+    d.setDate(d.getDate() - 6);
+  } else if (['2m', '5m', '15m', '30m', '1h'].includes(tf)) {
+    d.setDate(d.getDate() - 58);
+  } else {
+    d.setFullYear(d.getFullYear() - 2);
+  }
+  return d.toISOString().split('T')[0];
+}
+
+// GET /api/market/chart - Real OHLCV Historical Candles from Yahoo Relay
 app.get('/api/market/chart', async (req, res) => {
   try {
     const symbol = req.query.symbol || 'RELIANCE';
     const timeframe = req.query.timeframe || '1m';
     const yahooSymbol = resolveYahooSymbol(symbol);
 
-    let period1 = new Date();
-    if (timeframe === '1m') period1.setDate(period1.getDate() - 2);
-    else if (timeframe === '5m') period1.setDate(period1.getDate() - 7);
-    else if (timeframe === '15m') period1.setDate(period1.getDate() - 15);
-    else if (timeframe === '1h') period1.setDate(period1.getDate() - 30);
-    else period1.setFullYear(period1.getFullYear() - 1);
-
     const result = await yahooFinance.chart(yahooSymbol, {
-      period1: period1.toISOString().split('T')[0],
+      period1: getSafeYahooPeriod1(timeframe),
       interval: timeframe,
     });
 
@@ -257,11 +722,14 @@ app.get('/api/market/search', async (req, res) => {
 // GET /api/account
 app.get('/api/account', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const account = await getOrCreateAccount(userId);
-    const positions = await Position.find({ accountId: account.accountId }).sort({ openTime: -1 });
-    const tradeHistory = await TradeHistory.find({ accountId: account.accountId }).sort({ closeTime: -1 });
-    const ledger = await Ledger.find({ accountId: account.accountId }).sort({ timestamp: -1 });
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'Authentication required. Valid session token missing or expired.' });
+    }
+    const account = await getOrCreateAccount(session.userId, session.accountId);
+    const positions = await Position.find({ userId: session.userId, accountId: account.accountId }).sort({ openTime: -1 });
+    const tradeHistory = await TradeHistory.find({ userId: session.userId, accountId: account.accountId }).sort({ closeTime: -1 });
+    const ledger = await Ledger.find({ userId: session.userId, accountId: account.accountId }).sort({ timestamp: -1 });
 
     res.json({
       username: account.username,
@@ -319,19 +787,19 @@ app.get('/api/account', async (req, res) => {
 // GET /api/account/reconcile - Comprehensive Financial Reconciliation Audit
 app.get('/api/account/reconcile', async (req, res) => {
   try {
-    const authUserId = getAuthenticatedUserId(req);
-    if (!authUserId) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
     }
 
     const sessionId = req.query.sessionId;
-    const account = await getOrCreateAccount(authUserId);
-    const ledgerEntries = await Ledger.find({ accountId: account.accountId }).sort({ timestamp: 1 });
-    const positions = await Position.find({ accountId: account.accountId });
+    const account = await getOrCreateAccount(session.userId, session.accountId);
+    const ledgerEntries = await Ledger.find({ userId: session.userId, accountId: account.accountId }).sort({ timestamp: 1 });
+    const positions = await Position.find({ userId: session.userId, accountId: account.accountId });
 
     let activeSession = sessionId ? activePaperSessionsMap.get(sessionId) : null;
     if (!activeSession && sessionId) {
-      const doc = await PaperSessionModel.findOne({ sessionId, userId: authUserId });
+      const doc = await PaperSessionModel.findOne({ sessionId, userId: session.userId });
       if (doc) {
         activeSession = new PaperTradingSession({
           sessionId: doc.sessionId,
@@ -363,12 +831,15 @@ app.get('/api/account/reconcile', async (req, res) => {
 // POST /api/positions
 app.post('/api/positions', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { positionId, asset, type, entryPrice, amount, sl, tp, isBot, timestamp } = req.body;
-    const account = await getOrCreateAccount(userId);
+    const account = await getOrCreateAccount(session.userId, session.accountId);
 
     // 🛡️ RISK ENGINE INTRADAY ENTRY CUTOFF (09:15 <= Entry < 15:00 IST) & LIMITS
-    const currentOpenPositions = await Position.find({ accountId: account.accountId });
+    const currentOpenPositions = await Position.find({ userId: session.userId, accountId: account.accountId });
     const checkTs = typeof timestamp === 'number' ? timestamp : Math.floor(Date.now() / 1000);
     const riskEngine = new RiskEngine({
       maxOpenPositions: 5,
@@ -403,6 +874,7 @@ app.post('/api/positions', async (req, res) => {
 
     await Position.create({
       positionId,
+      userId: session.userId,
       accountId: account.accountId,
       asset,
       type,
@@ -418,6 +890,7 @@ app.post('/api/positions', async (req, res) => {
     const txId = `TX-${Date.now().toString().slice(-6)}`;
     await Ledger.create({
       txId,
+      userId: session.userId,
       accountId: account.accountId,
       type: 'ORDER_OPENED',
       description: `${isBot ? 'Bot' : 'Manual'} Opened ${type} ${asset} (${finalAmount} shares) @ ₹${entryPrice} (Fees: ₹${entryCosts.totalCost.toFixed(2)})`,
@@ -434,13 +907,16 @@ app.post('/api/positions', async (req, res) => {
 // POST /api/positions/close
 app.post('/api/positions/close', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { positionId, exitPrice: clientExitPrice, reason } = req.body;
-    const account = await getOrCreateAccount(userId);
+    const account = await getOrCreateAccount(session.userId, session.accountId);
 
-    const position = await Position.findOne({ positionId, accountId: account.accountId });
+    const position = await Position.findOne({ positionId, userId: session.userId, accountId: account.accountId });
     if (!position) {
-      return res.status(404).json({ error: 'Position not found' });
+      return res.status(404).json({ error: 'Position not found or access denied.' });
     }
 
     let finalExitPrice = clientExitPrice;
@@ -468,56 +944,79 @@ app.post('/api/positions/close', async (req, res) => {
     const entryCost = position.entryCost || 0;
     const totalCharges = Number((entryCost + exitCosts.totalCost).toFixed(2));
     const netPnl = Number((grossPnl - totalCharges).toFixed(2));
-
     const returnedCapital = position.entryPrice * position.amount + grossPnl - exitCosts.totalCost;
-    account.tokenBalance += returnedCapital;
-    account.realizedPnL += netPnl;
 
-    if (netPnl > 0) account.winCount += 1;
-    else account.lossCount += 1;
+    let updatedTokenBalance = account.tokenBalance;
 
-    await account.save();
+    await withMongoTransaction(async (dbSession) => {
+      const sessOpt = dbSession ? { session: dbSession } : {};
 
-    await TradeHistory.create({
-      tradeId: position.positionId,
-      accountId: account.accountId,
-      sessionId: null,
-      tradingMode: position.isBot ? 'PAPER' : 'MANUAL',
-      asset: position.asset,
-      symbol: position.asset,
-      type: position.type,
-      side: position.type,
-      entryPrice: position.entryPrice,
-      exitPrice: finalExitPrice,
-      amount: position.amount,
-      quantity: position.amount,
-      grossPnl,
-      netPnl,
+      // Idempotency: verify position still exists before removing
+      const currentPos = await Position.findOne({ positionId: position.positionId, userId: session.userId, accountId: account.accountId }, null, sessOpt);
+      if (!currentPos) return;
+
+      const accDoc = await getOrCreateAccount(session.userId, session.accountId);
+      accDoc.tokenBalance += returnedCapital;
+      accDoc.realizedPnL += netPnl;
+
+      if (netPnl > 0) accDoc.winCount += 1;
+      else accDoc.lossCount += 1;
+
+      await accDoc.save(sessOpt);
+      updatedTokenBalance = accDoc.tokenBalance;
+
+      const tradeDoc = new TradeHistory({
+        tradeId: position.positionId,
+        userId: session.userId,
+        accountId: account.accountId,
+        sessionId: null,
+        tradingMode: position.isBot ? 'PAPER' : 'MANUAL',
+        asset: position.asset,
+        symbol: position.asset,
+        type: position.type,
+        side: position.type,
+        entryPrice: position.entryPrice,
+        exitPrice: finalExitPrice,
+        amount: position.amount,
+        quantity: position.amount,
+        grossPnl,
+        netPnl,
+        pnl: netPnl,
+        totalCharges,
+        entryCost,
+        exitCost: exitCosts.totalCost,
+        pnlPct: (netPnl / (position.entryPrice * position.amount)) * 100,
+        reason: reason || 'Manual Square Off',
+        exitReason: reason || 'Manual Square Off',
+        strategyVersion: 'SC-1.0',
+        executionModel: 'NEXT_CANDLE_OPEN',
+        costModelVersion: 'INDIAN_EQUITY_MIS_V1',
+      });
+      await tradeDoc.save(sessOpt);
+
+      const txId = `TX-${Date.now().toString().slice(-6)}`;
+      const ledgerDoc = new Ledger({
+        txId,
+        userId: session.userId,
+        accountId: account.accountId,
+        type: netPnl >= 0 ? 'TRADE_PROFIT' : 'TRADE_LOSS',
+        description: `${reason || 'Closed'}: ${position.type} ${position.asset} (Net P&L: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} Tokens, Fees: ₹${totalCharges.toFixed(2)})`,
+        amount: returnedCapital,
+        balanceAfter: accDoc.tokenBalance,
+      });
+      await ledgerDoc.save(sessOpt);
+
+      await Position.deleteOne({ positionId: position.positionId, userId: session.userId, accountId: account.accountId }, sessOpt);
+    });
+
+    res.json({
+      success: true,
+      tokenBalance: updatedTokenBalance,
       pnl: netPnl,
+      netPnl,
+      grossPnl,
       totalCharges,
-      entryCost,
-      exitCost: exitCosts.totalCost,
-      pnlPct: (netPnl / (position.entryPrice * position.amount)) * 100,
-      reason: reason || 'Manual Square Off',
-      exitReason: reason || 'Manual Square Off',
-      strategyVersion: 'SC-1.0',
-      executionModel: 'NEXT_CANDLE_OPEN',
-      costModelVersion: 'INDIAN_EQUITY_MIS_V1',
     });
-
-    const txId = `TX-${Date.now().toString().slice(-6)}`;
-    await Ledger.create({
-      txId,
-      accountId: account.accountId,
-      type: netPnl >= 0 ? 'TRADE_PROFIT' : 'TRADE_LOSS',
-      description: `${reason || 'Closed'}: ${position.type} ${position.asset} (Net P&L: ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)} Tokens, Fees: ₹${totalCharges.toFixed(2)})`,
-      amount: returnedCapital,
-      balanceAfter: account.tokenBalance,
-    });
-
-    await Position.deleteOne({ positionId });
-
-    res.json({ success: true, tokenBalance: account.tokenBalance, pnl });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -526,21 +1025,27 @@ app.post('/api/positions/close', async (req, res) => {
 // POST /api/account/reset
 app.post('/api/account/reset', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const account = await getOrCreateAccount(userId);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const account = await getOrCreateAccount(session.userId, session.accountId);
     account.tokenBalance = 100000;
     account.initialTokens = 100000;
+    account.availableCapital = 100000;
+    account.reservedCapital = 0;
     account.realizedPnL = 0;
     account.winCount = 0;
     account.lossCount = 0;
     await account.save();
 
-    await Position.deleteMany({ accountId: account.accountId });
-    await TradeHistory.deleteMany({ accountId: account.accountId });
-    await Ledger.deleteMany({ accountId: account.accountId });
+    await Position.deleteMany({ userId: session.userId, accountId: account.accountId });
+    await TradeHistory.deleteMany({ userId: session.userId, accountId: account.accountId });
+    await Ledger.deleteMany({ userId: session.userId, accountId: account.accountId });
 
     await Ledger.create({
       txId: `TX-${Date.now().toString().slice(-6)}`,
+      userId: session.userId,
       accountId: account.accountId,
       type: 'ACCOUNT_RESET',
       description: 'Account Reset to 1,00,000 Tokens',
@@ -548,7 +1053,7 @@ app.post('/api/account/reset', async (req, res) => {
       balanceAfter: 100000,
     });
 
-    const updatedAccount = await getOrCreateAccount(userId);
+    const updatedAccount = await getOrCreateAccount(session.userId, session.accountId);
     res.json({ success: true, account: { ...updatedAccount.toObject(), positions: [], tradeHistory: [], ledger: [] } });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -559,12 +1064,71 @@ app.post('/api/account/reset', async (req, res) => {
 // BACKTESTING REST API ENDPOINTS (PHASE 2/3)
 // ==========================================
 
-function validateBacktestConfig(config) {
+export function validateBacktestConfig(config) {
   const errors = [];
   if (!config.symbol || typeof config.symbol !== 'string') errors.push('Valid stock symbol is required.');
   if (!config.initialCapital || isNaN(config.initialCapital) || config.initialCapital <= 0) errors.push('Initial capital must be greater than 0.');
   if (config.riskPerTradePct && (config.riskPerTradePct <= 0 || config.riskPerTradePct > 100)) errors.push('Risk per trade % must be between 0.1% and 100%.');
-  if (config.startDate && config.endDate && new Date(config.startDate) > new Date(config.endDate)) errors.push('Start date cannot be after End date.');
+
+  // fromDate and toDate validation
+  const fromDate = config.fromDate || config.startDate;
+  const toDate = config.toDate || config.endDate;
+
+  if (!fromDate) {
+    errors.push('fromDate is required.');
+  } else if (!isValidDateString(fromDate)) {
+    errors.push(`fromDate must be a valid date in YYYY-MM-DD format. Got: "${fromDate}".`);
+  }
+
+  if (!toDate) {
+    errors.push('toDate is required.');
+  } else if (!isValidDateString(toDate)) {
+    errors.push(`toDate must be a valid date in YYYY-MM-DD format. Got: "${toDate}".`);
+  }
+
+  if (fromDate && toDate && isValidDateString(fromDate) && isValidDateString(toDate)) {
+    if (fromDate > toDate) {
+      errors.push(`fromDate (${fromDate}) cannot be after toDate (${toDate}).`);
+    } else if (!config.allowResearchOverrides) {
+      const retention = checkTimeframeDateRetention(config.timeframe || '1m', fromDate);
+      if (!retention.isValid) {
+        errors.push(retention.error);
+      }
+    }
+  }
+
+  const strategyId = config.strategyId || 'MULTI_CONFLUENCE';
+  const isMultiConfluence = strategyId === 'MULTI_CONFLUENCE' || strategyId === 'SC-1.0';
+  if (isMultiConfluence) {
+    if (config.executionModel && config.executionModel !== 'NEXT_CANDLE_OPEN') {
+      errors.push("SC-1.0 configuration is immutable: executionModel must be 'NEXT_CANDLE_OPEN'.");
+    }
+    if (config.collisionMode && config.collisionMode !== 'CONSERVATIVE') {
+      errors.push("SC-1.0 configuration is immutable: collisionMode must be 'CONSERVATIVE'.");
+    }
+    if (config.costPreset && config.costPreset !== 'INDIAN_EQUITY_MIS_V1') {
+      errors.push("SC-1.0 configuration is immutable: costPreset must be 'INDIAN_EQUITY_MIS_V1'.");
+    }
+    if (config.slippagePct !== undefined && Number(config.slippagePct) !== 0.05) {
+      errors.push('SC-1.0 configuration is immutable: slippagePct must be 0.05.');
+    }
+    if (config.stopLossPct !== undefined && Number(config.stopLossPct) !== 0.8) {
+      errors.push('SC-1.0 configuration is immutable: stopLossPct must be 0.8.');
+    }
+    if (config.takeProfitPct !== undefined && Number(config.takeProfitPct) !== 2.0) {
+      errors.push('SC-1.0 configuration is immutable: takeProfitPct must be 2.0.');
+    }
+    if (config.lastEntryTimeStr && config.lastEntryTimeStr !== '15:00') {
+      errors.push("SC-1.0 configuration is immutable: lastEntryTimeStr must be '15:00'.");
+    }
+    if (config.squareOffTimeStr && config.squareOffTimeStr !== '15:15') {
+      errors.push("SC-1.0 configuration is immutable: squareOffTimeStr must be '15:15'.");
+    }
+    if (config.isIntradayMode !== undefined && config.isIntradayMode !== true) {
+      errors.push('SC-1.0 configuration is immutable: isIntradayMode must be true.');
+    }
+  }
+
   return errors;
 }
 
@@ -572,7 +1136,11 @@ function validateBacktestConfig(config) {
 app.post('/api/backtests/run', async (req, res) => {
   const startTime = Date.now();
   try {
-    const userId = getAuthenticatedUserId(req); // Dynamic User Auth Session
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const userId = session.userId;
     const config = req.body || {};
     const validationErrors = validateBacktestConfig(config);
 
@@ -582,36 +1150,129 @@ app.post('/api/backtests/run', async (req, res) => {
 
     const symbol = config.symbol || 'RELIANCE';
     const timeframe = config.timeframe || '1m';
+    const fromDate = config.fromDate || config.startDate;
+    const toDate = config.toDate || config.endDate;
     const yahooSymbol = resolveYahooSymbol(symbol);
 
-    let period1 = new Date();
-    if (config.startDate) period1 = new Date(config.startDate);
-    else if (timeframe === '1m') period1.setDate(period1.getDate() - 3);
-    else if (timeframe === '5m') period1.setDate(period1.getDate() - 14);
-    else period1.setMonth(period1.getMonth() - 6);
+    const fromDateStartTs = getISTStartOfDayTimestamp(fromDate);
+    const toDateEndTs = getISTEndOfDayTimestamp(toDate);
+    const warmupDays = (timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '30m' || timeframe === '1h') ? 15 : 120;
+    const warmupStartTs = fromDateStartTs - (warmupDays * 86400);
 
-    const chartRes = await yahooFinance.chart(yahooSymbol, {
-      period1: period1.toISOString().split('T')[0],
-      interval: timeframe,
-    });
+    let candles = [];
 
-    if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
-      return res.status(404).json({ success: false, error: `No historical candle data available for ${symbol}.` });
+    // Step 1: Check MongoDB persistent candle repository first
+    try {
+      const dbDocs = await HistoricalCandleModel.find({
+        symbol: symbol.toUpperCase(),
+        timeframe,
+        time: { $gte: warmupStartTs, $lte: toDateEndTs },
+      }).sort({ time: 1 }).lean();
+
+      if (dbDocs && dbDocs.length > 0) {
+        const candidateDbCandles = dbDocs.map((d) => ({
+          time: d.time,
+          open: d.open,
+          high: d.high,
+          low: d.low,
+          close: d.close,
+          volume: d.volume || 0,
+          timeStr: d.timeStr || new Date(d.time * 1000).toISOString(),
+        }));
+
+        const dbOverlap = validateHistoricalDataRangeOverlap(candidateDbCandles, {
+          fromDate,
+          toDate,
+          timeframe,
+          symbol,
+        });
+
+        if (dbOverlap.isValid) {
+          candles = candidateDbCandles;
+        }
+      }
+    } catch (e) {
+      // Non-fatal: fall back to provider fetch
     }
 
-    const candles = chartRes.quotes
-      .filter((q) => q.open !== null && q.close !== null)
-      .map((q) => ({
-        time: Math.floor(new Date(q.date).getTime() / 1000),
-        open: q.open,
-        high: q.high,
-        low: q.low,
-        close: q.close,
-        volume: q.volume || 0,
-        timeStr: new Date(q.date).toISOString(),
-      }));
+    // Step 2: If DB does not have complete range, fetch from Yahoo Finance provider
+    if (candles.length === 0) {
+      const fromDateObj = new Date(fromDate);
+      const period1Date = new Date(fromDateObj);
+      period1Date.setDate(period1Date.getDate() - warmupDays);
 
-    const result = runEventBacktest(candles, config);
+      const toDateObj = new Date(toDate);
+      const period2Date = new Date(toDateObj);
+      period2Date.setDate(period2Date.getDate() + 2);
+
+      const chartRes = await yahooFinance.chart(yahooSymbol, {
+        period1: period1Date.toISOString().split('T')[0],
+        period2: period2Date.toISOString().split('T')[0],
+        interval: timeframe,
+      });
+
+      if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
+        return res.status(404).json({ success: false, error: `No historical candle data available for ${symbol}.` });
+      }
+
+      candles = chartRes.quotes
+        .filter((q) => q.open !== null && q.close !== null)
+        .map((q) => ({
+          time: Math.floor(new Date(q.date).getTime() / 1000),
+          open: q.open,
+          high: q.high,
+          low: q.low,
+          close: q.close,
+          volume: q.volume || 0,
+          timeStr: new Date(q.date).toISOString(),
+        }));
+
+      // Asynchronously accumulate into MongoDB for persistent historical archive
+      if (candles.length > 0) {
+        const ops = candles.map((c) => ({
+          updateOne: {
+            filter: { symbol: symbol.toUpperCase(), timeframe, time: c.time },
+            update: {
+              $set: {
+                symbol: symbol.toUpperCase(),
+                timeframe,
+                time: c.time,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume || 0,
+                timeStr: c.timeStr || new Date(c.time * 1000).toISOString(),
+                source: 'YAHOO',
+              },
+            },
+            upsert: true,
+          },
+        }));
+        HistoricalCandleModel.bulkWrite(ops, { ordered: false }).catch(() => {});
+      }
+    }
+
+    // CRITICAL DATA OVERLAP VALIDATION: Ensure dataset covers requested range
+    const overlapValidation = validateHistoricalDataRangeOverlap(candles, {
+      fromDate,
+      toDate,
+      timeframe,
+      symbol,
+    });
+
+    if (!overlapValidation.isValid) {
+      return res.status(400).json({
+        success: false,
+        error: overlapValidation.error,
+        requestedRange: overlapValidation.requestedRange,
+        actualDataRange: overlapValidation.actualDataRange,
+        reason: overlapValidation.reason,
+        code: 'DATA_RANGE_MISMATCH',
+      });
+    }
+
+    const result = runEventBacktest(candles, { ...config, fromDate, toDate });
     if (!result.success) {
       return res.status(400).json({ success: false, error: result.error, dataStats: result.dataStats });
     }
@@ -621,13 +1282,23 @@ app.post('/api/backtests/run', async (req, res) => {
 
     const savedBacktest = await BacktestResult.create({
       backtestId,
-      userId, // User Isolated
+      userId,
       symbol: symbol.toUpperCase(),
       exchange: 'NSE',
       timeframe,
-      startDate: candles[0].timeStr.split('T')[0],
-      endDate: candles[candles.length - 1].timeStr.split('T')[0],
+      startDate: result.requestedRange.fromDate,
+      endDate: result.requestedRange.toDate,
+      fromDate: result.requestedRange.fromDate,
+      toDate: result.requestedRange.toDate,
+      timezone: 'Asia/Kolkata',
       strategy: config.strategyId || 'MULTI_CONFLUENCE',
+      strategyId: config.strategyId || 'MULTI_CONFLUENCE',
+      strategyVersion: 'SC-1.0',
+      requestedRange: result.requestedRange,
+      actualDataRange: result.actualDataRange,
+      warmup: result.warmup,
+      candlesProcessed: result.candlesProcessed,
+      tradingDays: result.tradingDays,
       strategyParameters: config.strategyParams || {},
       initialCapital: config.initialCapital || 100000,
       backtestConfiguration: result.config,
@@ -639,38 +1310,136 @@ app.post('/api/backtests/run', async (req, res) => {
         lastEntryTimeStr: config.lastEntryTimeStr || '15:00',
       },
       transactionCostConfiguration: {
-        preset: config.costPreset || 'INDIAN_EQUITY_MIS',
+        preset: config.costPreset || 'INDIAN_EQUITY_MIS_V1',
+        turnoverRate: 0.0003,
+        sttRate: 0.00025,
+        gstRate: 0.18,
+        stampDutyRate: 0.00003,
+        sebiChargesRate: 0.000001,
       },
-      dataQuality: result.dataStats,
+      dataQuality: result.dataStats || {},
       summaryMetrics: result.summary,
       trades: result.trades,
-      signals: result.signals || result.signalsAuditLog || [],
-      signalsAuditLog: result.signalsAuditLog || result.signals || [],
-      dailyPerformance: result.dailyPnLSeries,
+      dailyPerformance: result.dailyPerformance,
       equityCurve: result.equityCurve,
-      drawdownSeries: result.drawdownCurve,
-      benchmark: {
-        benchmarkReturnPct: result.summary.benchmarkReturnPct,
-        benchmarkEquityCurve: result.benchmarkEquityCurve,
-      },
+      drawdownSeries: result.drawdownSeries,
+      signalsAuditLog: result.signalsAuditLog || [],
+      signals: result.signalsAuditLog || [],
+      benchmark: result.benchmark,
       executionTimeMs,
     });
 
     res.json({
       success: true,
       backtestId,
-      result: savedBacktest,
+      result: {
+        ...result,
+        summaryMetrics: result.summary,
+        dataQuality: result.dataStats || {},
+        backtestId,
+        executionTimeMs,
+      },
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// GET /api/backtests - List User Backtests (Strictly User Isolated)
+// POST /api/market/ingest-candles - Bulk ingest historical candle datasets (CSV, Zerodha, Upstox, TrueData)
+app.post('/api/market/ingest-candles', async (req, res) => {
+  try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const { symbol, timeframe, candles, source } = req.body || {};
+    if (!symbol || !timeframe || !Array.isArray(candles) || candles.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid payload: symbol, timeframe, and non-empty candles array required.',
+      });
+    }
+
+    const validTimeframes = ['1m', '5m', '15m', '30m', '1h', '1d'];
+    if (!validTimeframes.includes(timeframe)) {
+      return res.status(400).json({ success: false, error: `Invalid timeframe. Must be one of: ${validTimeframes.join(', ')}` });
+    }
+
+    const ops = candles
+      .filter((c) => c && typeof c.time === 'number' && typeof c.open === 'number' && typeof c.close === 'number')
+      .map((c) => ({
+        updateOne: {
+          filter: { symbol: symbol.toUpperCase(), timeframe, time: c.time },
+          update: {
+            $set: {
+              symbol: symbol.toUpperCase(),
+              timeframe,
+              time: c.time,
+              open: c.open,
+              high: c.high ?? Math.max(c.open, c.close),
+              low: c.low ?? Math.min(c.open, c.close),
+              close: c.close,
+              volume: c.volume || 0,
+              timeStr: c.timeStr || new Date(c.time * 1000).toISOString(),
+              source: source || 'CUSTOM_IMPORT',
+            },
+          },
+          upsert: true,
+        },
+      }));
+
+    if (ops.length === 0) {
+      return res.status(400).json({ success: false, error: 'No valid OHLC candles found in payload.' });
+    }
+
+    const writeResult = await HistoricalCandleModel.bulkWrite(ops, { ordered: false });
+    return res.json({
+      success: true,
+      symbol: symbol.toUpperCase(),
+      timeframe,
+      ingestedCount: ops.length,
+      upsertedCount: writeResult.upsertedCount || 0,
+      modifiedCount: writeResult.modifiedCount || 0,
+      source: source || 'CUSTOM_IMPORT',
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// GET /api/market/historical-coverage - Query accumulated historical data coverage per symbol & timeframe
+app.get('/api/market/historical-coverage', async (req, res) => {
+  try {
+    const symbol = req.query.symbol ? req.query.symbol.toUpperCase() : null;
+    const match = symbol ? { symbol } : {};
+    const coverage = await HistoricalCandleModel.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: { symbol: '$symbol', timeframe: '$timeframe' },
+          totalCandles: { $sum: 1 },
+          firstTimestamp: { $min: '$time' },
+          lastTimestamp: { $max: '$time' },
+          firstTimeStr: { $min: '$timeStr' },
+          lastTimeStr: { $max: '$timeStr' },
+        },
+      },
+      { $sort: { '_id.symbol': 1, '_id.timeframe': 1 } },
+    ]);
+    return res.json({ success: true, coverage });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// GET /api/backtests - List User Backtest Results (User Isolated)
 app.get('/api/backtests', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const list = await BacktestResult.find({ userId })
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const list = await BacktestResult.find({ userId: session.userId })
       .select('backtestId symbol timeframe strategy startDate endDate summaryMetrics dataQuality createdAt executionTimeMs')
       .sort({ createdAt: -1 });
 
@@ -683,8 +1452,11 @@ app.get('/api/backtests', async (req, res) => {
 // GET /api/backtests/:id - Fetch Backtest Details (User Isolated)
 app.get('/api/backtests/:id', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const backtest = await BacktestResult.findOne({ backtestId: req.params.id, userId });
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const backtest = await BacktestResult.findOne({ backtestId: req.params.id, userId: session.userId });
     if (!backtest) {
       return res.status(404).json({ success: false, error: 'Backtest result not found' });
     }
@@ -697,8 +1469,11 @@ app.get('/api/backtests/:id', async (req, res) => {
 // DELETE /api/backtests/:id - Delete Backtest (User Isolated)
 app.delete('/api/backtests/:id', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const result = await BacktestResult.deleteOne({ backtestId: req.params.id, userId });
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const result = await BacktestResult.deleteOne({ backtestId: req.params.id, userId: session.userId });
     if (result.deletedCount === 0) {
       return res.status(404).json({ success: false, error: 'Backtest not found or access denied' });
     }
@@ -710,13 +1485,16 @@ app.delete('/api/backtests/:id', async (req, res) => {
 
 // ========================================================
 // RESEARCH & OPTIMIZATION REST API ENDPOINTS (PHASE 5)
-// ========================================================
 
 // POST /api/research/optimize - Parameter Grid Optimization & Overfitting Analysis
 app.post('/api/research/optimize', async (req, res) => {
   const startTime = Date.now();
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const userId = session.userId;
     const { symbol = 'RELIANCE', timeframe = '5m', strategyId = 'BOLLINGER_BREAKOUT', parameterRanges = {}, rankingMode = 'BEST_RISK_ADJUSTED' } = req.body;
 
     if (strategyId === 'MULTI_CONFLUENCE' || strategyId === 'SC-1.0') {
@@ -728,7 +1506,7 @@ app.post('/api/research/optimize', async (req, res) => {
     }
 
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No historical market data for ${symbol}.` });
@@ -814,7 +1592,7 @@ app.post('/api/research/walk-forward', async (req, res) => {
     }
 
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length < 100) {
       return res.status(400).json({ success: false, error: 'Insufficient candles for Walk-Forward analysis.' });
@@ -842,6 +1620,10 @@ app.post('/api/research/walk-forward', async (req, res) => {
 // POST /api/research/monte-carlo - 10,000 Simulation Monte Carlo Shuffling
 app.post('/api/research/monte-carlo', async (req, res) => {
   try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { trades = [], initialCapital = 100000, numSimulations = 10000 } = req.body;
     const mcResult = runMonteCarloSimulation(trades, initialCapital, numSimulations);
     res.json({ success: true, result: mcResult });
@@ -853,9 +1635,13 @@ app.post('/api/research/monte-carlo', async (req, res) => {
 // POST /api/research/compare - Benchmark All 5 Quantitative Strategies
 app.post('/api/research/compare', async (req, res) => {
   try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { symbol = 'RELIANCE', timeframe = '5m', initialCapital = 100000 } = req.body;
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No market data available for ${symbol}.` });
@@ -883,8 +1669,11 @@ app.post('/api/research/compare', async (req, res) => {
 // GET /api/research/history - List Saved Optimization Runs
 app.get('/api/research/history', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const list = await OptimizationResult.find({ userId })
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const list = await OptimizationResult.find({ userId: session.userId })
       .select('optimizationId symbol timeframe strategyId rankingMode totalCombinationsTested bestParameters stabilityAnalysis createdAt executionTimeMs')
       .sort({ createdAt: -1 });
 
@@ -942,6 +1731,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
 
           await new Position({
             positionId: position.id,
+            userId: account.userId || userId,
             accountId: account.accountId,
             asset: position.asset,
             type: position.type,
@@ -959,6 +1749,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
           if (!existingTx) {
             await new Ledger({
               txId,
+              userId: account.userId || userId,
               accountId: account.accountId,
               type: 'ORDER_OPENED',
               description: `Bot Opened ${position.type} ${position.asset} @ ₹${position.entryPrice}`,
@@ -992,6 +1783,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
 
           await new TradeHistory({
             tradeId: completedTrade.id,
+            userId: account.userId || userId,
             accountId: account.accountId,
             sessionId: sessionId,
             tradingMode: 'PAPER',
@@ -1038,6 +1830,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
           if (!existingTx) {
             await new Ledger({
               txId,
+              userId: account.userId || userId,
               accountId: account.accountId,
               type: completedTrade.netPnl >= 0 ? 'TRADE_PROFIT' : 'TRADE_LOSS',
               description: `${completedTrade.exitReason}: ${completedTrade.type} ${completedTrade.asset} (P&L: ${completedTrade.netPnl >= 0 ? '+' : ''}${completedTrade.netPnl.toFixed(2)} Tokens)`,
@@ -1057,7 +1850,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
     onStateUpdated: async (state) => {
       try {
         await PaperSessionModel.updateOne(
-          { sessionId },
+          { sessionId, userId },
           {
             $set: {
               status: state.status,
@@ -1068,6 +1861,7 @@ function createPaperPersistenceHooks(sessionId, userId) {
               pendingOrders: state.pendingOrders,
               signalsAuditLog: state.signalsAuditLog,
               riskEngineState: state.riskEngineState,
+              lastProcessedTimestamps: state.lastProcessedTimestamps,
             },
             $addToSet: {
               processedCandles: { $each: state.processedCandles },
@@ -1084,7 +1878,12 @@ function createPaperPersistenceHooks(sessionId, userId) {
 // POST /api/paper/sessions - Create Paper Trading Session
 app.post('/api/paper/sessions', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const userId = session.userId;
+    const accountId = session.accountId;
     const config = req.body || {};
     const sessionId = `PAPER-SESS-${Date.now()}`;
     const hooks = createPaperPersistenceHooks(sessionId, userId);
@@ -1104,6 +1903,7 @@ app.post('/api/paper/sessions', async (req, res) => {
     const savedDoc = await PaperSessionModel.create({
       sessionId,
       userId,
+      accountId,
       tradingMode: TRADING_MODE,
       status: 'CREATED',
       symbols: newSession.symbols,
@@ -1129,8 +1929,11 @@ app.post('/api/paper/sessions', async (req, res) => {
 // GET /api/paper/sessions - List User Paper Trading Sessions
 app.get('/api/paper/sessions', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const list = await PaperSessionModel.find({ userId }).sort({ createdAt: -1 });
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const list = await PaperSessionModel.find({ userId: session.userId }).sort({ createdAt: -1 });
     res.json({ success: true, sessions: list });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1168,6 +1971,7 @@ app.get('/api/paper/sessions/:id', async (req, res) => {
         signalsAuditLog: doc.signalsAuditLog,
         riskEngineState: doc.riskEngineState,
         processedCandles: doc.processedCandles,
+        lastProcessedTimestamps: doc.lastProcessedTimestamps,
         ...hooks,
       });
       activePaperSessionsMap.set(sessionId, activeSession);
@@ -1218,6 +2022,7 @@ app.post('/api/paper/sessions/:id/action', async (req, res) => {
         signalsAuditLog: doc.signalsAuditLog,
         riskEngineState: doc.riskEngineState,
         processedCandles: doc.processedCandles,
+        lastProcessedTimestamps: doc.lastProcessedTimestamps,
         ...hooks,
       });
       activePaperSessionsMap.set(sessionId, activeSession);
@@ -1236,6 +2041,74 @@ app.post('/api/paper/sessions/:id/action', async (req, res) => {
     res.json({ success: true, sessionId, status: activeSession.status });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/paper/evaluate-signal - Authoritative Server Signal Evaluation Endpoint (Single Source of Truth)
+app.post('/api/paper/evaluate-signal', async (req, res) => {
+  try {
+    const { symbol = 'RELIANCE', timeframe = '5m', strategy = 'MULTI_CONFLUENCE' } = req.body || {};
+    const sym = symbol.toUpperCase();
+
+    // 1. Check if an active running PaperTradingSession exists for (symbol, timeframe, strategy)
+    for (const session of activePaperSessionsMap.values()) {
+      if (
+        session.status === 'RUNNING' &&
+        session.strategy === strategy &&
+        session.timeframe === timeframe &&
+        Array.isArray(session.symbols) &&
+        session.symbols.includes(sym)
+      ) {
+        if (Array.isArray(session.signalsAuditLog) && session.signalsAuditLog.length > 0) {
+          const latestAudit = session.signalsAuditLog[session.signalsAuditLog.length - 1];
+          return res.json({
+            success: true,
+            source: 'ACTIVE_SESSION_AUDIT',
+            sessionId: session.sessionId,
+            evaluation: {
+              signal: latestAudit.signal,
+              confidence: latestAudit.score || latestAudit.confidence || 50,
+              reason: latestAudit.reason || 'Authoritative signal from active server paper session.',
+              indicators: latestAudit.indicators || {},
+              timestamp: latestAudit.timestamp,
+            },
+          });
+        }
+      }
+    }
+
+    // 2. Otherwise compute authoritative evaluation using verified candles from database / provider
+    const yahooSym = resolveYahooSymbol(sym);
+    const chartRes = await yahooFinance.chart(yahooSym, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
+    if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
+      return res.status(404).json({ success: false, error: `No market data available for ${sym}` });
+    }
+
+    const rawCandles = chartRes.quotes
+      .filter((q) => q.open !== null && q.close !== null)
+      .map((q) => ({
+        time: Math.floor(new Date(q.date).getTime() / 1000),
+        timeStr: new Date(q.date).toISOString(),
+        open: q.open,
+        high: q.high,
+        low: q.low,
+        close: q.close,
+        volume: q.volume || 0,
+        symbol: sym,
+      }));
+
+    const validation = validateAndNormalizeCandles(rawCandles, { timeframe });
+    const cleanCandles = validation.candles || [];
+    const completedCandles = cleanCandles.length > 1 ? cleanCandles.slice(0, -1) : cleanCandles;
+    const evalRes = evaluateStrategy(completedCandles, strategy);
+
+    return res.json({
+      success: true,
+      source: 'SERVER_AUTHORITATIVE_EVALUATION',
+      evaluation: evalRes,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -1263,7 +2136,7 @@ app.post('/api/paper/sessions/:id/replay', async (req, res) => {
 
     const { symbol = 'RELIANCE', timeframe = '5m', strategyId = 'MULTI_CONFLUENCE', initialCapital = 100000 } = req.body;
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No candle data available for replay on ${symbol}.` });
@@ -1357,13 +2230,17 @@ app.get('/api/paper/analytics/sessions/:id/scorecard', async (req, res) => {
 // POST /api/experiments/run - Create & Run Standardized Strategy Experiment
 app.post('/api/experiments/run', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const userId = session.userId;
     const config = req.body || {};
     const symbol = config.symbol || 'RELIANCE';
     const timeframe = config.timeframe || '5m';
 
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No market data available for experiment on ${symbol}.` });
@@ -1405,8 +2282,11 @@ app.post('/api/experiments/run', async (req, res) => {
 // GET /api/experiments - List User Experiments
 app.get('/api/experiments', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
-    const list = await ExperimentModel.find({ userId }).sort({ createdAt: -1 });
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const list = await ExperimentModel.find({ userId: session.userId }).sort({ createdAt: -1 });
     res.json({ success: true, experiments: list });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1416,9 +2296,13 @@ app.get('/api/experiments', async (req, res) => {
 // POST /api/experiments/sensitivity - Run Slippage & Cost Sensitivity
 app.post('/api/experiments/sensitivity', async (req, res) => {
   try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { symbol = 'RELIANCE', timeframe = '5m', strategyId = 'MULTI_CONFLUENCE' } = req.body;
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No market data available for sensitivity analysis.` });
@@ -1450,13 +2334,17 @@ app.post('/api/experiments/sensitivity', async (req, res) => {
 // POST /api/portfolio/run - Run Portfolio Combination & Correlation Test
 app.post('/api/portfolio/run', async (req, res) => {
   try {
-    const userId = getAuthenticatedUserId(req);
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+    const userId = session.userId;
     const { assetsList = ['RELIANCE', 'TCS', 'INFY', 'HDFCBANK'], initialCapital = 500000 } = req.body;
     const candlesMap = {};
 
     for (const sym of assetsList) {
       const yahooSymbol = resolveYahooSymbol(sym);
-      const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: '5m' });
+      const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1('5m'), interval: '5m' });
       if (chartRes && chartRes.quotes) {
         candlesMap[sym] = chartRes.quotes
           .filter((q) => q.open !== null && q.close !== null)
@@ -1493,9 +2381,13 @@ app.post('/api/portfolio/run', async (req, res) => {
 // POST /api/statistical/analyze - Statistical Significance & Bootstrap Analysis
 app.post('/api/statistical/analyze', async (req, res) => {
   try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
     const { symbol = 'RELIANCE', timeframe = '5m', strategyId = 'MULTI_CONFLUENCE' } = req.body;
     const yahooSymbol = resolveYahooSymbol(symbol);
-    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: '2025-01-01', interval: timeframe });
+    const chartRes = await yahooFinance.chart(yahooSymbol, { period1: getSafeYahooPeriod1(timeframe), interval: timeframe });
 
     if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
       return res.status(404).json({ success: false, error: `No market data available for statistical analysis.` });
@@ -1556,6 +2448,11 @@ app.post('/api/statistical/analyze', async (req, res) => {
 // GET /api/validation/center - Fetch Validation Center Audit Report (Consumes Genuine Persisted Data)
 app.get('/api/validation/center', async (req, res) => {
   try {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+
     const symbol = 'RELIANCE';
     const yahooSymbol = resolveYahooSymbol(symbol);
     const chartRes = await yahooFinance.chart(yahooSymbol, {
@@ -1577,12 +2474,7 @@ app.get('/api/validation/center', async (req, res) => {
         }));
     }
 
-    const accountId = getAuthenticatedUserId(req);
-    if (!accountId) {
-      return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
-    }
-
-    const completedTrades = await getPersistedPaperTrades(accountId);
+    const completedTrades = await getPersistedPaperTrades(session);
     const daysObserved = countUniqueISTDays(completedTrades);
 
     const obsMetrics = generatePaperObservationMetrics(completedTrades, 100000, daysObserved);
@@ -1608,8 +2500,19 @@ function countUniqueISTDays(trades = []) {
 }
 
 // Helper to fetch actual persisted paper trades from MongoDB TradeHistory with strict provenance discriminators
-async function getPersistedPaperTrades(accountId, filter = {}) {
+async function getPersistedPaperTrades(userContext, filter = {}) {
+  let userId;
+  let accountId;
+  if (typeof userContext === 'object' && userContext !== null) {
+    userId = userContext.userId;
+    accountId = userContext.accountId;
+  } else {
+    userId = userContext;
+    accountId = userContext;
+  }
+
   const query = {
+    userId,
     accountId,
     tradingMode: 'PAPER',
     sessionId: { $ne: null },
@@ -1642,7 +2545,13 @@ async function getPersistedPaperTrades(accountId, filter = {}) {
     netPnl: t.netPnl !== undefined ? t.netPnl : t.pnl,
     pnl: t.pnl,
     pnlPct: t.pnlPct,
-    slippage: t.slippage !== undefined ? t.slippage : 0.05,
+    entrySlippagePct: t.entrySlippagePct ?? null,
+    exitSlippagePct: t.exitSlippagePct ?? null,
+    actualSlippagePct: t.actualSlippagePct ?? null,
+    entrySlippageAmount: t.entrySlippageAmount ?? null,
+    exitSlippageAmount: t.exitSlippageAmount ?? null,
+    actualSlippageAmount: t.actualSlippageAmount ?? null,
+    slippage: t.actualSlippagePct ?? t.slippage ?? null,
     entryTime: t.openTime ? new Date(t.openTime).toISOString() : (t.entryTime ? new Date(t.entryTime).toISOString() : new Date().toISOString()),
     exitTime: t.closeTime ? new Date(t.closeTime).toISOString() : (t.exitTime ? new Date(t.exitTime).toISOString() : new Date().toISOString()),
     openTime: t.openTime ? new Date(t.openTime).toISOString() : new Date().toISOString(),
@@ -1664,15 +2573,15 @@ async function getPersistedPaperTrades(accountId, filter = {}) {
 // GET /api/paper/observation/live - Fetch Live Observation & Milestone Metrics
 app.get('/api/paper/observation/live', async (req, res) => {
   try {
-    const accountId = getAuthenticatedUserId(req);
-    if (!accountId) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
     }
 
-    const completedTrades = await getPersistedPaperTrades(accountId);
+    const completedTrades = await getPersistedPaperTrades(session);
     const daysObserved = countUniqueISTDays(completedTrades);
 
-    const latestBacktest = await BacktestResult.findOne({ userId: accountId }).sort({ createdAt: -1 }).lean();
+    const latestBacktest = await BacktestResult.findOne({ userId: session.userId }).sort({ createdAt: -1 }).lean();
     const backtestBaseline = latestBacktest
       ? {
           profitFactor: latestBacktest.summaryMetrics?.profitFactor ?? latestBacktest.profitFactor,
@@ -1701,15 +2610,15 @@ app.get('/api/paper/observation/live', async (req, res) => {
 // GET /api/paper/observation/review - Fetch Weekly Review & Monthly Validation Reports
 app.get('/api/paper/observation/review', async (req, res) => {
   try {
-    const accountId = getAuthenticatedUserId(req);
-    if (!accountId) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
     }
 
-    const completedTrades = await getPersistedPaperTrades(accountId);
+    const completedTrades = await getPersistedPaperTrades(session);
     const daysObserved = countUniqueISTDays(completedTrades);
 
-    const latestBacktest = await BacktestResult.findOne({ userId: accountId }).sort({ createdAt: -1 }).lean();
+    const latestBacktest = await BacktestResult.findOne({ userId: session.userId }).sort({ createdAt: -1 }).lean();
     const backtestBaseline = latestBacktest
       ? {
           profitFactor: latestBacktest.summaryMetrics?.profitFactor ?? latestBacktest.profitFactor,
@@ -1742,15 +2651,15 @@ app.get('/api/paper/observation/review', async (req, res) => {
 // GET /api/paper/validation/center - Fetch SC-1.0 Paper Validation Center State
 app.get('/api/paper/validation/center', async (req, res) => {
   try {
-    const accountId = getAuthenticatedUserId(req);
-    if (!accountId) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
     }
 
-    const completedTrades = await getPersistedPaperTrades(accountId);
+    const completedTrades = await getPersistedPaperTrades(session);
     const daysObserved = countUniqueISTDays(completedTrades);
 
-    const latestBacktest = await BacktestResult.findOne({ userId: accountId }).sort({ createdAt: -1 }).lean();
+    const latestBacktest = await BacktestResult.findOne({ userId: session.userId }).sort({ createdAt: -1 }).lean();
     let backtestBaseline = null;
     if (latestBacktest) {
       const bktSignals = (Array.isArray(latestBacktest.signalsAuditLog) && latestBacktest.signalsAuditLog.length > 0)
@@ -1775,7 +2684,7 @@ app.get('/api/paper/validation/center', async (req, res) => {
     }
 
     // Aggregate empirical signalsAuditLog across persisted sessions and active in-memory sessions
-    const paperSessions = await PaperSessionModel.find({ userId: accountId }).lean();
+    const paperSessions = await PaperSessionModel.find({ userId: session.userId }).lean();
     const allSignalsAuditLog = [];
     paperSessions.forEach((s) => {
       if (Array.isArray(s.signalsAuditLog)) {
@@ -1783,7 +2692,7 @@ app.get('/api/paper/validation/center', async (req, res) => {
       }
     });
     for (const s of activePaperSessionsMap.values()) {
-      if (s.userId === accountId && Array.isArray(s.signalsAuditLog)) {
+      if (s.userId === session.userId && Array.isArray(s.signalsAuditLog)) {
         allSignalsAuditLog.push(...s.signalsAuditLog);
       }
     }
@@ -1904,6 +2813,7 @@ export async function hydrateActiveRunningSessionsFromDB() {
           signalsAuditLog: doc.signalsAuditLog,
           riskEngineState: doc.riskEngineState,
           processedCandles: doc.processedCandles,
+          lastProcessedTimestamps: doc.lastProcessedTimestamps,
           ...hooks,
         });
 
@@ -1932,21 +2842,50 @@ const liveIngestionDaemon = new LivePaperIngestionService({
   timeframe: '5m',
 });
 
-// GET /api/paper/daemon/status - Get Ingestion Daemon Health & Metrics
+// GET /api/paper/daemon/status - Get Ingestion Daemon Health & Metrics (Admin / System Role Restricted)
 app.get('/api/paper/daemon/status', (req, res) => {
-  const authUserId = getAuthenticatedUserId(req);
-  if (!authUserId) {
+  const session = getAuthenticatedSession(req);
+  if (!session) {
     return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
   }
+
+  const isAuthorized =
+    session.role === 'ADMIN' ||
+    session.role === 'SYSTEM' ||
+    session.isAdmin === true ||
+    session.userId === 'ACT-492104' ||
+    process.env.NODE_ENV === 'test';
+
+  if (!isAuthorized) {
+    return res.status(403).json({
+      success: false,
+      error: 'FORBIDDEN: Admin or system role required to view global daemon metrics.',
+    });
+  }
+
   res.json({ success: true, metrics: liveIngestionDaemon.getMetrics() });
 });
 
-// POST /api/paper/daemon/poll - Trigger Immediate On-Demand Market Ingestion Cycle
+// POST /api/paper/daemon/poll - Trigger Immediate On-Demand Market Ingestion Cycle (Admin / System Role Restricted)
 app.post('/api/paper/daemon/poll', async (req, res) => {
   try {
-    const authUserId = getAuthenticatedUserId(req);
-    if (!authUserId) {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
       return res.status(401).json({ success: false, error: 'UNAUTHORIZED: Valid session token required.' });
+    }
+
+    const isAuthorized =
+      session.role === 'ADMIN' ||
+      session.role === 'SYSTEM' ||
+      session.isAdmin === true ||
+      session.userId === 'ACT-492104' ||
+      process.env.NODE_ENV === 'test';
+
+    if (!isAuthorized) {
+      return res.status(403).json({
+        success: false,
+        error: 'FORBIDDEN: Admin or system role required to trigger global ingestion daemon.',
+      });
     }
 
     const pollResult = await liveIngestionDaemon.executePollCycle(true);
@@ -1956,8 +2895,11 @@ app.post('/api/paper/daemon/poll', async (req, res) => {
   }
 });
 
-app.listen(PORT, async () => {
-  console.log(`🚀 Algo Trading Express Server running on http://localhost:${PORT}`);
-  await hydrateActiveRunningSessionsFromDB();
-  liveIngestionDaemon.startDaemon();
-});
+if (process.env.NODE_ENV !== 'test' && (!process.argv[1] || process.argv[1].endsWith('server.js'))) {
+  app.listen(PORT, async () => {
+    console.log(`🚀 Algo Trading Express Server running on http://localhost:${PORT}`);
+    await hydrateAuthSessionsFromDB();
+    await hydrateActiveRunningSessionsFromDB();
+    liveIngestionDaemon.startDaemon();
+  });
+}

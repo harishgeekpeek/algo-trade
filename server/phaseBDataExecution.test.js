@@ -204,7 +204,7 @@ export async function runPhaseBDataExecutionTests() {
   const syntheticDataset = [];
   for (let i = 0; i < 60; i++) {
     syntheticDataset.push({
-      time: 1787000000 + i * 60,
+      time: 1786600000 + i * 60,
       open: 100 + i * 0.5,
       high: 102 + i * 0.5,
       low: 99 + i * 0.5,

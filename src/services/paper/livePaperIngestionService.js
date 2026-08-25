@@ -19,6 +19,7 @@
 
 import YahooFinance from 'yahoo-finance2';
 import { validateAndNormalizeCandles } from '../backtesting/dataValidator.js';
+import { getTimeframeSeconds } from '../backtesting/tradingCalendar.js';
 
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 
@@ -50,11 +51,7 @@ export function isIndianMarketOpen(date = new Date()) {
 }
 
 export function parseTimeframeToSeconds(timeframe = '5m') {
-  const tf = String(timeframe).toLowerCase().trim();
-  if (tf.endsWith('m')) return parseInt(tf, 10) * 60;
-  if (tf.endsWith('h')) return parseInt(tf, 10) * 3600;
-  if (tf.endsWith('d')) return parseInt(tf, 10) * 86400;
-  return 300; // Default 5m = 300s
+  return getTimeframeSeconds(timeframe);
 }
 
 /**
@@ -211,24 +208,39 @@ export class LivePaperIngestionService {
       return { status: 'IDLE', reason: 'No RUNNING paper sessions found in memory or database.' };
     }
 
-    // Collect distinct symbols across all active running sessions
-    const targetSymbols = new Set(this.symbols);
-    runningSessions.forEach((s) => {
-      if (Array.isArray(s.symbols)) {
-        s.symbols.forEach((sym) => targetSymbols.add(sym));
-      }
+    // Collect distinct (symbol, timeframe) subscriptions across all active running sessions
+    const subscriptionMap = new Map(); // key: "SYMBOL:TIMEFRAME" -> { symbol, timeframe, sessions: [] }
+
+    runningSessions.forEach((session) => {
+      const tf = session.timeframe || '5m';
+      const symbolsList = Array.isArray(session.symbols) && session.symbols.length > 0
+        ? session.symbols
+        : this.symbols;
+
+      symbolsList.forEach((sym) => {
+        const symbolKey = `${sym.toUpperCase()}:${tf}`;
+        if (!subscriptionMap.has(symbolKey)) {
+          subscriptionMap.set(symbolKey, {
+            symbol: sym.toUpperCase(),
+            timeframe: tf,
+            sessions: [],
+          });
+        }
+        subscriptionMap.get(symbolKey).sessions.push(session);
+      });
     });
 
     const results = [];
 
-    for (const symbol of targetSymbols) {
+    for (const [key, subscription] of subscriptionMap.entries()) {
+      const { symbol, timeframe, sessions } = subscription;
       try {
         const yahooSym = resolveYahooSymbol(symbol);
         const sevenDaysAgo = new Date(Date.now() - 7 * 86400 * 1000).toISOString().split('T')[0];
 
         const chartRes = await yahooFinance.chart(yahooSym, {
           period1: sevenDaysAgo,
-          interval: this.timeframe,
+          interval: timeframe,
         });
 
         if (!chartRes || !chartRes.quotes || chartRes.quotes.length === 0) {
@@ -248,11 +260,15 @@ export class LivePaperIngestionService {
             symbol: symbol.toUpperCase(),
           }));
 
-        const cleanCandles = validateAndNormalizeCandles(rawCandles);
-        if (cleanCandles.length === 0) continue;
+        const validation = validateAndNormalizeCandles(rawCandles, { timeframe });
+        if (!validation.isValid || !Array.isArray(validation.candles) || validation.candles.length === 0) {
+          continue;
+        }
+
+        const cleanCandles = validation.candles;
 
         // STRICT INVARIANT: Prove completion mathematically rather than assuming array order
-        const completionResult = selectVerifiedCompletedCandle(cleanCandles, this.timeframe);
+        const completionResult = selectVerifiedCompletedCandle(cleanCandles, timeframe);
         if (!completionResult.isComplete || !completionResult.verifiedCandle) continue;
 
         const latestCandle = completionResult.verifiedCandle;
@@ -265,24 +281,22 @@ export class LivePaperIngestionService {
           historicalCandles: lookbackHistory,
         };
 
-        // Feed into all relevant running sessions
-        for (const session of runningSessions) {
-          if (session.symbols.includes(symbol.toUpperCase()) || session.symbols.includes(symbol)) {
-            const processRes = await session.processCandle(candleWithHistory);
-            if (processRes.processed) {
-              this.ingestionMetrics.candlesIngested += 1;
-              results.push({ symbol, status: 'INGESTED', time: latestCandle.timeStr });
-            } else {
-              this.ingestionMetrics.duplicatesIgnored += 1;
-              results.push({ symbol, status: 'SKIPPED', reason: processRes.reason });
-            }
+        // Feed only into the specific sessions subscribed to this exact symbol and timeframe
+        for (const session of sessions) {
+          const processRes = await session.processCandle(candleWithHistory);
+          if (processRes.processed) {
+            this.ingestionMetrics.candlesIngested += 1;
+            results.push({ symbol, timeframe, status: 'INGESTED', time: latestCandle.timeStr });
+          } else {
+            this.ingestionMetrics.duplicatesIgnored += 1;
+            results.push({ symbol, timeframe, status: 'SKIPPED', reason: processRes.reason });
           }
         }
 
-        this.lastIngestedTimestamps.set(symbol.toUpperCase(), latestCandle.time);
+        this.lastIngestedTimestamps.set(key, latestCandle.time);
       } catch (err) {
         this.ingestionMetrics.errorsEncountered += 1;
-        console.error(`[Paper Ingestion Daemon] Error polling ${symbol}:`, err.message);
+        console.error(`[Paper Ingestion Daemon] Error polling ${symbol} (${timeframe}):`, err.message);
       }
     }
 

@@ -62,14 +62,15 @@ export async function runPhaseEStressTests() {
   assert(evaluateStrategy([{ close: 100 }, { close: 101 }], 'MULTI_CONFLUENCE').signal === 'NEUTRAL', 'E1.3: 2 candles produces NEUTRAL');
 
   // 2. Corrupt / Inverted OHLC
+  const baseETs = 1735704000; // 09:30 IST Wednesday
   const corruptCandles = [
-    { time: 1000, open: NaN, high: 100, low: 90, close: 95, volume: 10 },
-    { time: 1060, open: 100, high: Infinity, low: 90, close: 95, volume: 10 },
-    { time: 1120, open: -100, high: 100, low: 90, close: 95, volume: 10 },
-    { time: 1180, open: 100, high: 80, low: 120, close: 95, volume: 10 }, // High < Low
-    { time: 1240, open: 100, high: 105, low: 95, close: 102, volume: 10 }, // Valid
+    { time: baseETs, open: NaN, high: 100, low: 90, close: 95, volume: 10 },
+    { time: baseETs + 60, open: 100, high: Infinity, low: 90, close: 95, volume: 10 },
+    { time: baseETs + 120, open: -100, high: 100, low: 90, close: 95, volume: 10 },
+    { time: baseETs + 180, open: 100, high: 80, low: 120, close: 95, volume: 10 }, // High < Low
+    { time: baseETs + 240, open: 100, high: 105, low: 95, close: 102, volume: 10 }, // Valid
   ];
-  const normRes = validateAndNormalizeCandles(corruptCandles);
+  const normRes = validateAndNormalizeCandles(corruptCandles, { timeframe: '1m' });
   assert(normRes.stats.invalidCandlesCount === 4, 'E1.4: Validator detects 4 corrupt/inverted candles');
   assert(normRes.candles.length === 1, 'E1.5: Purges invalid candles preserving only 1 valid candle');
 

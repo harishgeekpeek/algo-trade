@@ -107,7 +107,7 @@ export async function runAllPhase4ValidationTests() {
   const lowCapRes = runMultiSymbolPortfolioBacktest(symbolsCandlesMap, {
     initialCapital: 500, // Insufficient capital for 6 high-value stocks
     allocationPct: 10,
-    isIntradayMode: false,
+    isIntradayMode: true,
   });
   assert(lowCapRes.success === true, 'Capital Margin Cap Engine runs without crashing on low capital');
 

@@ -2,19 +2,22 @@ import mongoose from 'mongoose';
 
 const TradeHistorySchema = new mongoose.Schema({
   tradeId: { type: String, required: true, unique: true, index: true },
+  userId: { type: String, default: 'ACT-492104', index: true },
   accountId: { type: String, default: 'ACT-492104', index: true },
   sessionId: { type: String, default: null, index: true },
   tradingMode: { type: String, enum: ['PAPER', 'LIVE_SIM', 'MANUAL'], default: 'PAPER', index: true },
-  asset: { type: String, required: true },
-  symbol: { type: String, default: null },
-  type: { type: String, required: true },
-  side: { type: String, default: null },
+  symbol: { type: String, required: true, index: true },
+  asset: { type: String, default: null },
+  side: { type: String, enum: ['BUY', 'SELL'], required: true, index: true },
+  type: { type: String, default: null }, // Backward compatibility alias
   signalCandleTime: { type: Date, default: null },
   entryTime: { type: Date, default: Date.now },
   exitTime: { type: Date, default: Date.now },
   openTime: { type: Date, default: Date.now },
   closeTime: { type: Date, default: Date.now },
+  rawEntryPrice: { type: Number, default: null },
   entryPrice: { type: Number, required: true },
+  rawExitPrice: { type: Number, default: null },
   exitPrice: { type: Number, required: true },
   quantity: { type: Number, default: null },
   amount: { type: Number, required: true },
@@ -43,4 +46,3 @@ const TradeHistorySchema = new mongoose.Schema({
 });
 
 export default mongoose.models.TradeHistory || mongoose.model('TradeHistory', TradeHistorySchema);
-

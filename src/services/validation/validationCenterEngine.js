@@ -65,36 +65,36 @@ export function runValidationCenterAudit(candles = [], paperMetrics = {}) {
       : (Array.isArray(paperMetrics) ? paperMetrics.length : 0));
 
   const backtestBaseline = paperMetrics.backtestBaseline || {
-    profitFactor: paperMetrics.backtestProfitFactor || 1.8,
-    maxDrawdownPct: paperMetrics.backtestMaxDrawdownPct || 10.0,
-    expectancy: paperMetrics.backtestExpectancy || 100,
+    profitFactor: paperMetrics.backtestProfitFactor ?? null,
+    maxDrawdownPct: paperMetrics.backtestMaxDrawdownPct ?? null,
+    expectancy: paperMetrics.backtestExpectancy ?? null,
   };
 
   const normalizedMetrics = {
     daysObserved,
     totalTrades: tradesObserved,
-    profitFactor: paperMetrics.profitFactor,
-    expectancy: paperMetrics.expectancy,
-    maxDrawdownPct: paperMetrics.maxDrawdownPct,
-    top5ContributionPct: paperMetrics.top5ContributionPct,
-    avgSlippagePct: paperMetrics.avgSlippagePct,
-    signalMatchPct: paperMetrics.signalMatchPct,
+    profitFactor: paperMetrics.profitFactor ?? null,
+    expectancy: paperMetrics.expectancy ?? null,
+    maxDrawdownPct: paperMetrics.maxDrawdownPct ?? null,
+    top5ContributionPct: paperMetrics.top5ContributionPct ?? null,
+    avgSlippagePct: paperMetrics.avgSlippagePct ?? null,
+    signalMatchPct: paperMetrics.signalMatchPct ?? null,
   };
 
   // If completedTrades are provided, compute empirical metrics if not explicitly passed
   if (completedTrades.length > 0) {
-    if (normalizedMetrics.profitFactor === undefined) {
+    if (normalizedMetrics.profitFactor === null) {
       const wins = completedTrades.filter((t) => (t.netPnl || t.pnl || 0) > 0);
       const losses = completedTrades.filter((t) => (t.netPnl || t.pnl || 0) <= 0);
       const winSum = wins.reduce((sum, t) => sum + (t.netPnl || t.pnl || 0), 0);
       const lossSum = Math.abs(losses.reduce((sum, t) => sum + (t.netPnl || t.pnl || 0), 0));
       normalizedMetrics.profitFactor = lossSum > 0 ? Number((winSum / lossSum).toFixed(2)) : (winSum > 0 ? 999.0 : 0.0);
     }
-    if (normalizedMetrics.expectancy === undefined) {
+    if (normalizedMetrics.expectancy === null) {
       const totalNetPnl = completedTrades.reduce((sum, t) => sum + (t.netPnl || t.pnl || 0), 0);
       normalizedMetrics.expectancy = Number((totalNetPnl / completedTrades.length).toFixed(2));
     }
-    if (normalizedMetrics.top5ContributionPct === undefined) {
+    if (normalizedMetrics.top5ContributionPct === null) {
       const wins = completedTrades.filter((t) => (t.netPnl || t.pnl || 0) > 0);
       const winSum = wins.reduce((sum, t) => sum + (t.netPnl || t.pnl || 0), 0);
       if (wins.length > 0 && winSum > 0) {
@@ -105,7 +105,7 @@ export function runValidationCenterAudit(candles = [], paperMetrics = {}) {
         normalizedMetrics.top5ContributionPct = 0;
       }
     }
-    if (normalizedMetrics.avgSlippagePct === undefined) {
+    if (normalizedMetrics.avgSlippagePct === null) {
       const tradesWithSlippage = completedTrades.filter((t) => typeof (t.actualSlippagePct ?? t.slippagePct ?? t.slippage) === 'number');
       if (tradesWithSlippage.length > 0) {
         const sumSlippage = tradesWithSlippage.reduce((sum, t) => sum + (t.actualSlippagePct ?? t.slippagePct ?? t.slippage), 0);
@@ -114,24 +114,7 @@ export function runValidationCenterAudit(candles = [], paperMetrics = {}) {
     }
   }
 
-  // If synthetic mock paperMetrics passed in tests (like { profitFactor: 1.8, totalTrades: 120, dailyPnL: ... }), fill implied gate properties if not set
-  if (normalizedMetrics.profitFactor !== undefined && normalizedMetrics.expectancy === undefined) {
-    normalizedMetrics.expectancy = normalizedMetrics.profitFactor > 1.0 ? 50 : 0;
-  }
-  if (normalizedMetrics.profitFactor !== undefined && normalizedMetrics.maxDrawdownPct === undefined) {
-    normalizedMetrics.maxDrawdownPct = 5.0;
-  }
-  if (normalizedMetrics.profitFactor !== undefined && normalizedMetrics.top5ContributionPct === undefined) {
-    normalizedMetrics.top5ContributionPct = 25.0;
-  }
-  if (normalizedMetrics.profitFactor !== undefined && normalizedMetrics.avgSlippagePct === undefined) {
-    normalizedMetrics.avgSlippagePct = 0.05;
-  }
-  if (normalizedMetrics.profitFactor !== undefined && normalizedMetrics.signalMatchPct === undefined) {
-    normalizedMetrics.signalMatchPct = 99.0;
-  }
-
-  // Authoritative validation decision from the 10-gate engine
+  // Authoritative validation decision from the 10-gate engine (Missing values strictly remain null and evaluate to INSUFFICIENT DATA)
   const gatesEvaluation = evaluateValidationGates(normalizedMetrics, backtestBaseline, completedTrades);
 
   let finalValidationStatus = 'PAPER_VALIDATION_IN_PROGRESS';

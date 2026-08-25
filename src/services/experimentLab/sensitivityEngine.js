@@ -33,7 +33,8 @@ export function runSensitivityAnalysis(candles = [], config = {}) {
       strategyId,
       initialCapital,
       slippagePct: slip,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (res.success) {
@@ -62,7 +63,8 @@ export function runSensitivityAnalysis(candles = [], config = {}) {
       strategyId,
       initialCapital,
       riskPerTradePct: rLevel,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (res.success) {
@@ -85,7 +87,8 @@ export function runSensitivityAnalysis(candles = [], config = {}) {
       strategyId,
       initialCapital,
       costPreset: cp.id,
-      isIntradayMode: false,
+      isIntradayMode: true,
+      allowResearchOverrides: true,
     });
 
     if (res.success) {
